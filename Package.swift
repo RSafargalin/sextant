@@ -27,16 +27,20 @@ let package = Package(
                 "CIndexStoreShim",
                 .product(name: "IndexStoreDB", package: "indexstore-db"),
                 .product(name: "SwiftSyntax", package: "swift-syntax"),
-                .product(name: "SwiftParser", package: "swift-syntax")
+                .product(name: "SwiftParser", package: "swift-syntax"),
+                .product(name: "SwiftOperators", package: "swift-syntax")
             ]
         ),
         .executableTarget(
             name: "sextant",
             dependencies: ["SextantCore"]
         ),
+        // Gives the test process a home of its own before any test runs, so no test reads or
+        // writes the real `~/Library/Caches/sextant` or a client's configuration.
+        .target(name: "TestHome", path: "Tests/TestHome"),
         .testTarget(
             name: "SextantCoreTests",
-            dependencies: ["SextantCore"]
+            dependencies: ["SextantCore", "TestHome"]
         )
     ]
 )

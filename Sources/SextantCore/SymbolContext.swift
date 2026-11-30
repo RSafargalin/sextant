@@ -8,9 +8,25 @@ public struct SymbolContext: Sendable, Codable {
     public let references: [SourceLocation]
     public let callerCount: Int
     public let callers: [SourceLocation]
+    /// The first callees, up to the sample limit; `calleeCount` is how many there are in all.
     public let callees: [RelatedSymbol]
+    /// Every callee the index records, of which `callees` is the sample. Not part of the encoded
+    /// form, whose shape is fixed.
+    public var calleeCount: Int = 0
+    /// How many call sites those callees are called from — more than `calleeCount` when one is
+    /// called several times. Not part of the encoded form.
+    public var calleeSiteCount: Int = 0
     public let implementations: [RelatedSymbol]
     public let supertypes: [RelatedSymbol]
+    /// Present only over an index that is stale against its snapshot.
+    public var staleness: Staleness?
+    /// For a property: the kinds of its accessors whose calls `callers` are (`getter`, `setter`).
+    public var callerAccessors: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case name, kinds, definitions, referenceCount, references, callerCount, callers, callees,
+             implementations, supertypes, staleness, callerAccessors
+    }
 }
 
 extension IndexStore: SemanticIndex {}
@@ -29,9 +45,14 @@ public extension SemanticIndex {
         guard !definitions.isEmpty else { return nil }
 
         let referenceHits = lookup(name: name, query: .references, limit: .max).flatMap { $0.references }
-        let callerHits = lookup(name: name, query: .callers, limit: .max).flatMap { $0.references }
+        let callerLookup = lookup(name: name, query: .callers, limit: .max)
+        // A call that lands on several symbols of the name — an implementation and the requirement
+        // it satisfies — is one call site.
+        var seenCallers = Set<String>()
+        let callerHits = callerLookup.flatMap { $0.references }.filter { seenCallers.insert($0.key).inserted }
+        let callees = related(toName: name, query: .callees, limit: .max)
 
-        return SymbolContext(
+        var context = SymbolContext(
             name: name,
             kinds: Array(Set(definitions.map { $0.kind })).sorted(),
             definitions: definitions.compactMap { $0.definition },
@@ -39,9 +60,15 @@ public extension SemanticIndex {
             references: Array(referenceHits.prefix(sampleLimit)),
             callerCount: callerHits.count,
             callers: Array(callerHits.prefix(sampleLimit)),
-            callees: related(toName: name, query: .callees, limit: sampleLimit),
+            callees: Array(callees.prefix(sampleLimit)),
             implementations: related(toName: name, query: .implementations, limit: .max),
             supertypes: related(toName: name, query: .supertypes, limit: .max)
         )
+        let accessors = Set(callerLookup.flatMap { $0.accessors ?? [] })
+        if !accessors.isEmpty { context.callerAccessors = accessors.sorted() }
+        // Callees are counted by symbol, as `callees` counts them; the sites are counted apart.
+        context.calleeCount = Set(callees.map(\.usr)).count
+        context.calleeSiteCount = callees.count
+        return context
     }
 }

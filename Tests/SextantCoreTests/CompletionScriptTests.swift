@@ -52,6 +52,16 @@ struct CompletionScriptTests {
         #expect(bash.contains("compgen -f"))          // files for --rules and --spec
     }
 
+    @Test("Which flags complete paths is read from the catalog's flag kinds, not a list of its own")
+    func pathKindsComeFromTheCatalog() {
+        // `--derived-data` takes a directory and was missing from a hand-kept list.
+        #expect(CompletionScript.directoryFlags == ["--project", "--scope", "--index-store", "--derived-data"])
+        #expect(CompletionScript.fileFlags == ["--rules", "--spec", "--index-lib"])
+        let bash = CompletionScript.script(for: .bash)
+        let directoryCase = bash.components(separatedBy: "\n").first { $0.contains("--derived-data") && $0.hasSuffix(")") }
+        #expect(directoryCase?.contains("--project") == true)
+    }
+
     /// The real check: a shell parses what was generated. An unescaped `:` or `[` in a future
     /// command summary would produce a script that looks fine and fails on load.
     @Test("The generated script is accepted by the shell itself", arguments: CompletionScript.Shell.allCases)
@@ -72,5 +82,17 @@ struct CompletionScriptTests {
 
         #expect(process.terminationStatus == 0,
                 "\(shell.rawValue) rejected the script: \(String(decoding: output, as: UTF8.self))")
+    }
+
+    @Test("Declared values are offered: a choice flag's words, and the words of a positional argument")
+    func declaredValuesAreOffered() {
+        let bash = CompletionScript.script(for: .bash)
+        #expect(bash.contains("--store-policy)\n      COMPREPLY=( $(compgen -W \"recency union coverage\" -- \"$cur\") )"))
+        #expect(bash.contains("store:0) words=\"show use\""))
+        #expect(bash.contains("store:1) words=\"recency union coverage\""))
+        #expect(bash.contains("completion:0) words=\"zsh bash\""))
+        let zsh = CompletionScript.script(for: .zsh)
+        #expect(zsh.contains(":value:(recency union coverage)'"))
+        #expect(zsh.contains("'1:argument:(show use)' '2:argument:(recency union coverage)'"))
     }
 }

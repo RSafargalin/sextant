@@ -12,12 +12,7 @@ struct CrossCheckSkewTests {
     private static var binary: URL? {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let build = root.appendingPathComponent(".build")
-        for triple in (try? FileManager.default.contentsOfDirectory(atPath: build.path)) ?? [] {
-            let candidate = build.appendingPathComponent("\(triple)/debug/sextant")
-            if FileManager.default.isExecutableFile(atPath: candidate.path) { return candidate }
-        }
-        return nil
+        return BuildProducts.sextantBinary(under: root)
     }
 
     private func sextant(_ arguments: [String]) throws -> String {
@@ -56,12 +51,7 @@ struct CrossCheckSkewTests {
         try? build.run()
         build.waitUntilExit()
         guard build.terminationStatus == 0 else { return nil }
-        let buildDirectory = root.appendingPathComponent(".build")
-        for triple in (try? FileManager.default.contentsOfDirectory(atPath: buildDirectory.path)) ?? [] {
-            let store = buildDirectory.appendingPathComponent("\(triple)/debug/index/store").path
-            if FileManager.default.fileExists(atPath: store) { return (root, store) }
-        }
-        return nil
+        return BuildProducts.indexStore(under: root).map { store in (root, store) }
     }
 
     /// The measured case: uses inside a branch this build does not contain. The gap has a reason,
@@ -69,13 +59,13 @@ struct CrossCheckSkewTests {
     /// include it".
     @Test("occurrences in an unbuilt #if branch are named as the reason for the gap")
     func conditionalOccurrencesAreNamed() throws {
-        guard let fixture = buildFixture("""
+        let fixture = try #require(buildFixture("""
             public struct Gadget {}
             public func used() { _ = Gadget() }
             #if os(Linux)
             public func linuxOnly() { _ = Gadget(); _ = Gadget() }
             #endif
-            """) else { return }
+            """), "the throwaway package did not build, so nothing here would be checked")
         defer { try? FileManager.default.removeItem(at: fixture.root) }
 
         let output = try sextant(["refs", "Gadget", "--project", fixture.root.path,
@@ -89,10 +79,10 @@ struct CrossCheckSkewTests {
     /// prints on every run is one nobody reads.
     @Test("counts that agree say nothing extra")
     func agreeingCountsAreSilent() throws {
-        guard let fixture = buildFixture("""
+        let fixture = try #require(buildFixture("""
             public struct Plain {}
             public func used() { _ = Plain() }
-            """) else { return }
+            """), "the throwaway package did not build, so nothing here would be checked")
         defer { try? FileManager.default.removeItem(at: fixture.root) }
 
         let output = try sextant(["refs", "Plain", "--project", fixture.root.path,

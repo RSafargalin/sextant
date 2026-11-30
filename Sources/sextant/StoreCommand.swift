@@ -29,17 +29,22 @@ private func showStores(arguments: [String]) -> Int32 {
     // decide, and "what does it actually cover" is the question they came with.
     let (found, source) = indexCandidates(in: arguments)
     let root = projectRoot(in: arguments)
-    let candidates = found.map {
+    let measured = found.map {
         $0.measuringCoverage(projectRoot: URL(fileURLWithPath: root, isDirectory: true),
                              libraryPath: optionValue("--index-lib", in: arguments))
     }
+    let policy = storePolicy(in: arguments)
+    let resolution = StoreSelection.resolve(measured, policy: policy?.policy)
+    let candidates = resolution.candidates
     print("── index stores — \(shorten(root))")
 
     guard !candidates.isEmpty else {
         print("   none found. Build one with `sextant index`, or name one with --index-store.")
         return 0
     }
-    print("   found by: \(source.rawValue)")
+    let sources = source == .explicit ? [source]
+        : Array(Set(candidates.map { IndexProvenance.Source.of(storePath: $0.path) })).sorted { $0.rawValue < $1.rawValue }
+    print("   found by: \(sources.map(\.rawValue).joined(separator: ", "))")
     for candidate in candidates.sorted(by: { ($0.modified ?? .distantPast) > ($1.modified ?? .distantPast) }) {
         let stamp = candidate.modified.map { StoreSelection.stamp($0) } ?? "no units"
         print("\n   \(shorten(candidate.path))")
@@ -47,22 +52,33 @@ private func showStores(arguments: [String]) -> Int32 {
         if let coverage = candidate.coverage {
             print("     covers: \(coverage.summary) of this project"
                   + (coverage.foreign > 0 ? "   ·   \(coverage.foreign) unit(s) from outside it" : ""))
-        } else if candidate.isUsable {
+        } else if candidate.modified != nil {
             print("     covers: not measurable (libIndexStore unavailable) — ranking by coverage would")
             print("             fall back to recency")
         }
+        if candidate.modified != nil {
+            print("     freshness: \(freshnessLine(IndexFreshness.report(storePaths: [candidate.path], projectRoot: root)))")
+        }
+        if let writer = StoreSelection.writer(ofPath: candidate.path) { print("     \(writer)") }
         if let origin = candidate.origin { print("     built from: \(shorten(origin))") }
-        if let rejection = candidate.rejection { print("     NOT usable: \(rejection)") }
+        if let reason = StoreSelection.reasonNotRead(candidate, in: resolution) { print("     not read: \(reason)") }
     }
 
     let usable = candidates.filter(\.isUsable)
     print("")
-    if let (policy, origin) = storePolicy(in: arguments) {
+    print("   rule: \(StoreSelection.ownStoreRule).")
+    if let (policy, origin) = policy {
         print("   policy: \(policy.rawValue) (from \(origin)) — \(policy.title)")
-        let chosen = StoreSelection.choose(from: candidates, policy: policy)
-        print("   with it, \(chosen.count) of \(usable.count) usable store(s) are read:")
-        chosen.forEach { print("     \(shorten($0.path))") }
-    } else if usable.count > 1 {
+        print("   with it, \(resolution.chosen.count) of \(usable.count) usable store(s) are read:")
+        resolution.chosen.forEach { print("     \(shorten($0.path))") }
+    } else if resolution.decidedByOwnStoreRule {
+        print("   policy: not set — the rule decides: the store `sextant index` built is read:")
+        resolution.chosen.forEach { print("     \(shorten($0.path))") }
+        print("   and the \(resolution.setAsideByOwnStoreRule) store(s) an ordinary build left are not:")
+        resolution.candidates.filter { $0.rejection == StoreSelection.ownStoreRuleReason }
+            .forEach { print("     \(shorten($0.path))") }
+        print("   To read them instead or as well, set a policy: `sextant store use <\(StorePolicy.known)>`.")
+    } else if resolution.needsPolicy {
         print("   policy: NOT SET — with several usable stores nothing is chosen, and every")
         print("   semantic command refuses rather than guess. The options:")
         for policy in StorePolicy.allCases {
@@ -79,6 +95,22 @@ private func showStores(arguments: [String]) -> Int32 {
         print("   second checkout). Set it in advance with `sextant store use <\(StorePolicy.known)>`.")
     }
     return 0
+}
+
+/// One store's freshness in a line: the verdict, what changed, and the basis it was judged on.
+private func freshnessLine(_ report: IndexFreshness.Report) -> String {
+    var line: String
+    switch report.state {
+    case .fresh: line = "fresh"
+    case .stale:
+        let reasons = report.reasons()
+        line = "STALE" + (reasons.isEmpty ? " — sources are newer" : " — " + reasons.joined(separator: "; "))
+    case .unknown: line = "unknown (empty or unreadable)"
+    }
+    line += " (\(report.basisDescription))"
+    if report.testsSkipped { line += "; built without tests (`--no-tests`)" }
+    if let note = report.snapshotNote { line += "; \(note)" }
+    return line
 }
 
 /// Records the decision in `.sextant.json`, keeping whatever else is in the file.
@@ -99,14 +131,22 @@ private func useStorePolicy(named name: String, arguments: [String]) -> Int32 {
         }
         object = parsed
     }
+    // An atomic write replaces the file by renaming over it, which a read-only file does not
+    // stop: its protection is honoured here instead of being silently undone.
+    if FileManager.default.fileExists(atPath: path), !FileManager.default.isWritableFile(atPath: path) {
+        reportError("sextant store use: \(shorten(path)) is read-only — the policy was not written. "
+                    + "Make it writable, or pass --store-policy per command.")
+        return 1
+    }
     object[StorePolicy.configKey] = policy.rawValue
     do {
         let data = try JSONSerialization.data(withJSONObject: object,
                                               options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         try (String(decoding: data, as: UTF8.self) + "\n").write(toFile: path, atomically: true, encoding: .utf8)
     } catch {
+        // Not a usage error: the command was understood and the file system refused it.
         reportError("sextant store use: could not write \(shorten(path)): \(error)")
-        return 2
+        return 1
     }
     print("── store policy: \(policy.title)")
     print("   \(policy.what)")

@@ -13,12 +13,7 @@ struct KnownDefectsSurfaceTests {
     private static var binary: URL? {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let build = root.appendingPathComponent(".build")
-        for triple in (try? FileManager.default.contentsOfDirectory(atPath: build.path)) ?? [] {
-            let candidate = build.appendingPathComponent("\(triple)/debug/sextant")
-            if FileManager.default.isExecutableFile(atPath: candidate.path) { return candidate }
-        }
-        return nil
+        return BuildProducts.sextantBinary(under: root)
     }
 
     private struct Output {
@@ -75,7 +70,7 @@ struct KnownDefectsSurfaceTests {
 
     private struct Fixture { let root: URL; let store: String }
 
-    private func buildFixture(name: String, files: [String: String], manifest: String) -> Fixture? {
+    private func writeFixture(name: String, files: [String: String], manifest: String) -> URL {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("sextant-surface-\(name)-\(UUID().uuidString)")
         var all = files
@@ -85,6 +80,11 @@ struct KnownDefectsSurfaceTests {
             try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? contents.write(to: file, atomically: true, encoding: .utf8)
         }
+        return root
+    }
+
+    private func buildFixture(name: String, files: [String: String], manifest: String) -> Fixture? {
+        let root = writeFixture(name: name, files: files, manifest: manifest)
         let build = Process()
         build.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         build.arguments = ["swift", "build", "--enable-index-store", "--package-path", root.path]
@@ -93,12 +93,7 @@ struct KnownDefectsSurfaceTests {
         try? build.run()
         build.waitUntilExit()
         guard build.terminationStatus == 0 else { return nil }
-        let buildDirectory = root.appendingPathComponent(".build")
-        for triple in (try? FileManager.default.contentsOfDirectory(atPath: buildDirectory.path)) ?? [] {
-            let candidate = buildDirectory.appendingPathComponent("\(triple)/debug/index/store").path
-            if FileManager.default.fileExists(atPath: candidate) { return Fixture(root: root, store: candidate) }
-        }
-        return nil
+        return BuildProducts.indexStore(under: root).map { candidate in Fixture(root: root, store: candidate) }
     }
 
     /// A mixed package: one Swift target and one Objective-C target, which is the shape the
@@ -111,17 +106,18 @@ struct KnownDefectsSurfaceTests {
                                   products: [.library(name: "\(name)", targets: ["\(name)"])],
                                   targets: [.target(name: "legacy"), .target(name: "\(name)", dependencies: ["legacy"])])
             """
-        let fixture = buildFixture(name: name, files: [
+        let root = writeFixture(name: name, files: [
             "Sources/\(name)/a.swift": "public struct Thing {}\n",
             "Sources/legacy/include/legacy.h": "#import <Foundation/Foundation.h>\n@interface Legacy : NSObject\n- (NSInteger)legacyValue;\n- (NSInteger)twice;\n@end\n",
             "Sources/legacy/legacy.m": objcBody,
         ], manifest: manifest)
-        guard let fixture else { return nil }
         // Capture the compile flags the way a user would — `index` builds and records them, and
         // without them the clang layer has nothing to run on and calls every file unscanned.
-        guard let captured = try? sextant(["index", "--project", fixture.root.path]),
+        // The build is left to `index`: one of SwiftPM's build systems states the flags only
+        // while compiling, and a package built beforehand would give it nothing to compile.
+        guard let captured = try? sextant(["index", "--project", root.path]),
               captured.all.contains("compile database") else { return nil }
-        return fixture
+        return BuildProducts.indexStore(under: root).map { store in Fixture(root: root, store: store) }
     }
 
     // MARK: - clang layer
@@ -132,7 +128,8 @@ struct KnownDefectsSurfaceTests {
     @Test("a non-UTF-8 byte does not move the reported column")
     func nonUTF8DoesNotShiftOffsets() throws {
         let clean = "#import \"legacy.h\"\n// cafe cafe cafe\n@implementation Legacy\n- (NSInteger)legacyValue { return 1; }\n- (NSInteger)twice { return [self legacyValue] * 2; }\n@end\n"
-        guard let fixture = mixedFixture(name: "enc", objcBody: clean) else { return }
+        let fixture = try #require(mixedFixture(name: "enc", objcBody: clean), "the throwaway package did not build, so nothing here would be checked")
+        defer { BuildProducts.removeIndexSnapshots(under: fixture.root) }
 
         let good = try sextant(["search", "[$X legacyValue]", "--project", fixture.root.path])
         try #require(good.stdout.contains("[self legacyValue]"))
@@ -154,7 +151,8 @@ struct KnownDefectsSurfaceTests {
     @Test("an unreadable C-family source is reported as not scanned")
     func unreadableSourceIsReported() throws {
         let body = "#import \"legacy.h\"\n@implementation Legacy\n- (NSInteger)legacyValue { return 1; }\n- (NSInteger)twice { return [self legacyValue] * 2; }\n@end\n"
-        guard let fixture = mixedFixture(name: "perm", objcBody: body) else { return }
+        let fixture = try #require(mixedFixture(name: "perm", objcBody: body), "the throwaway package did not build, so nothing here would be checked")
+        defer { BuildProducts.removeIndexSnapshots(under: fixture.root) }
         let file = fixture.root.appendingPathComponent("Sources/legacy/legacy.m")
         try? FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path) }
@@ -171,7 +169,8 @@ struct KnownDefectsSurfaceTests {
     @Test("repo_map over MCP covers the same languages as the CLI")
     func mcpRepoMapCoversCFamily() throws {
         let body = "#import \"legacy.h\"\n@implementation Legacy\n- (NSInteger)legacyValue { return 1; }\n- (NSInteger)twice { return [self legacyValue] * 2; }\n@end\n"
-        guard let fixture = mixedFixture(name: "mcpmap", objcBody: body) else { return }
+        let fixture = try #require(mixedFixture(name: "mcpmap", objcBody: body), "the throwaway package did not build, so nothing here would be checked")
+        defer { BuildProducts.removeIndexSnapshots(under: fixture.root) }
 
         let cli = try sextant(["map", "--project", fixture.root.path])
         try #require(cli.stdout.contains("legacy.m"))
@@ -186,14 +185,14 @@ struct KnownDefectsSurfaceTests {
     /// The agent, the main consumer, cannot see the trust marker at all.
     @Test("an MCP answer carries the provenance the CLI prints")
     func mcpAnswersCarryProvenance() throws {
-        guard let fixture = buildFixture(name: "prov", files: [
+        let fixture = try #require(buildFixture(name: "prov", files: [
             "Sources/prov/a.swift": "public struct Thing {}\npublic let one = Thing()\n",
         ], manifest: """
             // swift-tools-version: 5.9
             import PackageDescription
             let package = Package(name: "prov", products: [.library(name: "prov", targets: ["prov"])],
                                   targets: [.target(name: "prov")])
-            """) else { return }
+            """), "the throwaway package did not build, so nothing here would be checked")
         // Make the index stale the way ordinary work does: edit without rebuilding.
         Thread.sleep(forTimeInterval: 1.1)
         try? "public struct Thing {}\npublic let one = Thing()\npublic let two = Thing()\n"
@@ -211,14 +210,14 @@ struct KnownDefectsSurfaceTests {
     /// "no implementations found", which is a claim about a symbol that was never there.
     @Test("list_implementations distinguishes an unknown symbol from one without implementations")
     func listImplementationsNamesUnknownSymbols() throws {
-        guard let fixture = buildFixture(name: "impl", files: [
+        let fixture = try #require(buildFixture(name: "impl", files: [
             "Sources/impl/a.swift": "public protocol Shape {}\npublic struct Round: Shape {}\n",
         ], manifest: """
             // swift-tools-version: 5.9
             import PackageDescription
             let package = Package(name: "impl", products: [.library(name: "impl", targets: ["impl"])],
                                   targets: [.target(name: "impl")])
-            """) else { return }
+            """), "the throwaway package did not build, so nothing here would be checked")
 
         let known = try callTool("list_implementations", arguments: ["symbol": "Shape"], project: fixture.root.path)
         try #require(known?.text.contains("Round") == true)

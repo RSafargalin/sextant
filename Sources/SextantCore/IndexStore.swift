@@ -87,9 +87,10 @@ public final class IndexStore {
         var count = 0
         var roots: Set<String> = []
         for occurrence in resolveOccurrences(forName: name) where !isInScope(occurrence.location) {
-            guard Self.isProjectSource(occurrence.location) else { continue }
-            count += 1
+            guard !occurrence.location.isSystem else { continue }
             let path = URL(fileURLWithPath: occurrence.location.path).resolvingSymlinksInPath().path
+            guard !Self.isBuildProduct(path: path, root: projectScope) else { continue }
+            count += 1
             if let worktree = Self.worktreePrefix(of: path) { roots.insert(worktree) }
         }
         return (count, roots)
@@ -97,35 +98,48 @@ public final class IndexStore {
 
     /// Symbols with the given name: the definition plus occurrences of the requested kind.
     public func lookup(name: String, query: SymbolQuery, limit: Int = 1000) -> [SymbolHit] {
+        lookup(name: name, query: query, limit: limit, indexedText: nil)
+    }
+
+    /// `lookup`, with the text each file was indexed from for files that changed since: the
+    /// positions are checked against the text they were recorded in.
+    func lookup(name: String, query: SymbolQuery, limit: Int, indexedText: ((String) -> [String]?)?) -> [SymbolHit] {
         let definitions = resolveOccurrences(forName: name)
 
         var definitionByUSR: [String: SymbolOccurrence] = [:]
         for occurrence in definitions where occurrence.roles.contains(.definition) && isInScope(occurrence.location) {
             definitionByUSR[occurrence.symbol.usr] = occurrence
         }
-        if definitionByUSR.isEmpty {
-            for occurrence in definitions where isInScope(occurrence.location) {
-                definitionByUSR[occurrence.symbol.usr] = occurrence
-            }
+        // A symbol of the name whose recorded occurrence here is not a definition — declared in a
+        // header, or an external symbol known only by its uses — is answered beside the defined
+        // ones, not only when none of them is defined: one defined symbol must not hide the rest.
+        // Its hit carries no definition unless the database has one by USR, and says so.
+        for occurrence in definitions where definitionByUSR[occurrence.symbol.usr] == nil && isInScope(occurrence.location) {
+            definitionByUSR[occurrence.symbol.usr] = occurrence
         }
 
         return definitionByUSR.map { usr, definitionOccurrence in
             // For callers, account for protocol dispatch: calls land on the requirement that
             // the method overrides (relation .overrideOf), so its call sites are added too.
             var usrsToQuery = [usr]
+            var accessors: [String] = []
             if query == .callers {
                 for occurrence in database.occurrences(ofUSR: usr, roles: .overrideOf) {
                     for relation in occurrence.relations where relation.roles.contains(.overrideOf) {
                         usrsToQuery.append(relation.symbol.usr)
                     }
                 }
+                // A property is never called itself: its callers are the callers of its accessors.
+                let found = accessorsOf(usrsToQuery)
+                usrsToQuery += found.map(\.usr)
+                accessors = Array(Set(found.compactMap { SymbolName.accessorKind(of: $0.name) })).sorted()
             }
             var seen = Set<String>()
             var locations: [SourceLocation] = []
             for queryUSR in usrsToQuery {
                 for occurrence in database.occurrences(ofUSR: queryUSR, roles: query.roles) where isInScope(occurrence.location) {
                     let location = SourceLocation(occurrence)
-                    if seen.insert("\(location.path):\(location.line):\(location.column)").inserted {
+                    if seen.insert(location.key).inserted {
                         locations.append(location)
                     }
                 }
@@ -146,8 +160,9 @@ public final class IndexStore {
             // A macro records the same reference twice — where it is written and where it was
             // expanded from — so the positions the source does not carry are dropped before
             // anything is counted.
-            let carried = ReferencePositions.verified(locations, name: definitionOccurrence.symbol.name)
-            return SymbolHit(
+            let carried = ReferencePositions.verified(locations, name: definitionOccurrence.symbol.name,
+                                                      indexedText: indexedText)
+            var hit = SymbolHit(
                 name: definitionOccurrence.symbol.name,
                 usr: usr,
                 kind: "\(definitionOccurrence.symbol.kind)",
@@ -155,8 +170,27 @@ public final class IndexStore {
                 references: Array(carried.sorted(by: SourceLocation.isOrderedBefore).prefix(limit)),
                 totalReferences: carried.count
             )
+            if !accessors.isEmpty { hit.accessors = accessors }
+            return hit
         }
         .sorted { $0.usr < $1.usr }
+    }
+
+    /// Every position the index records for symbols with this name — definitions, declarations
+    /// and references alike.
+    func positions(forName name: String) -> [SourceLocation] {
+        var usrs = Set<String>()
+        for occurrence in resolveOccurrences(forName: name) where isInScope(occurrence.location) {
+            usrs.insert(occurrence.symbol.usr)
+        }
+        var result: [SourceLocation] = []
+        for usr in usrs.sorted() {
+            for occurrence in database.occurrences(ofUSR: usr, roles: [.definition, .declaration, .reference])
+            where isInScope(occurrence.location) {
+                result.append(SourceLocation(occurrence))
+            }
+        }
+        return result
     }
 
     /// Related symbols for a name (callees, implementations) through the index relations.
@@ -173,7 +207,7 @@ public final class IndexStore {
         var seen = Set<String>()
         var results: [RelatedSymbol] = []
         func add(_ symbol: Symbol, at location: SourceLocation) {
-            let key = "\(symbol.usr)|\(location.path):\(location.line):\(location.column)"
+            let key = "\(symbol.usr)|\(location.key)"
             guard seen.insert(key).inserted else { return }
             results.append(RelatedSymbol(name: symbol.name, usr: symbol.usr, kind: "\(symbol.kind)", location: location))
         }
@@ -260,9 +294,12 @@ public final class IndexStore {
                 add(occurrence.symbol, callSite: SourceLocation(occurrence))
             }
         case .callers:
-            for occurrence in database.occurrences(ofUSR: usr, roles: .call) where isInScope(occurrence.location) {
-                for relation in occurrence.relations where relation.roles.contains(.calledBy) {
-                    add(relation.symbol, callSite: SourceLocation(occurrence))
+            // A property's callers are the callers of its accessors.
+            for called in [usr] + accessorsOf([usr]).map(\.usr) {
+                for occurrence in database.occurrences(ofUSR: called, roles: .call) where isInScope(occurrence.location) {
+                    for relation in occurrence.relations where relation.roles.contains(.calledBy) {
+                        add(relation.symbol, callSite: SourceLocation(occurrence))
+                    }
                 }
             }
         }
@@ -274,21 +311,45 @@ public final class IndexStore {
             .filter { seen.insert($0.usr).inserted }
     }
 
-    /// A project source within the current project's scope: not SDK or vendored code, and (when a
-    /// root is given) under that root but not inside a foreign nested worktree.
+    /// The accessors of the given symbols — a property's getter, setter and observers — with their
+    /// names (`getter:area`). Empty for a symbol that has none.
+    private func accessorsOf(_ usrs: [String]) -> [(usr: String, name: String)] {
+        var seen = Set<String>()
+        var found: [(usr: String, name: String)] = []
+        for usr in usrs {
+            for occurrence in database.occurrences(relatedToUSR: usr, roles: .accessorOf)
+            where seen.insert(occurrence.symbol.usr).inserted {
+                found.append((occurrence.symbol.usr, occurrence.symbol.name))
+            }
+        }
+        return found
+    }
+
+    /// A project source within the current project's scope: not SDK code, not inside a build tree
+    /// or a dependency checkout, and (when a root is given) not inside a foreign nested worktree.
     private func isInScope(_ location: SymbolLocation) -> Bool {
-        guard Self.isProjectSource(location) else { return false }
-        guard let root = projectScope else { return true }
+        guard !location.isSystem else { return false }
         // Resolve the path the same way as the root: the index records paths as the compiler saw
-        let path = URL(fileURLWithPath: location.path).resolvingSymlinksInPath().path
+        // them, which need not be spelled the way the root is.
+        let path = projectScope == nil ? location.path : URL(fileURLWithPath: location.path).resolvingSymlinksInPath().path
+        guard !Self.isBuildProduct(path: path, root: projectScope) else { return false }
+        guard let root = projectScope else { return true }
         return Self.inScope(path: path, root: root)
     }
 
-    /// A project source: not SDK code and not a vendored dependency under .build/checkouts.
-    private static func isProjectSource(_ location: SymbolLocation) -> Bool {
-        !location.isSystem
-            && !location.path.contains("/.build/")
-            && !location.path.contains("/checkouts/")
+    /// Whether a path lies in a build tree — a SwiftPM `.build` directory, where dependency
+    /// checkouts and generated sources live — or in Xcode's dependency checkouts
+    /// (`SourcePackages/checkouts`). Judged on the part of the path below the project root when
+    /// the path is under it: a project that itself lives under such a directory keeps its own
+    /// sources, and a source directory that happens to be named `checkouts` is not a dependency.
+    static func isBuildProduct(path: String, root: String?) -> Bool {
+        var relevant = Substring(path)
+        if let root, path.hasPrefix(root.hasSuffix("/") ? root : root + "/") {
+            relevant = path.dropFirst(root.hasSuffix("/") ? root.count : root.count + 1)
+        }
+        let components = relevant.split(separator: "/")
+        if components.contains(".build") { return true }
+        return zip(components, components.dropFirst()).contains { $0 == "SourcePackages" && $1 == "checkouts" }
     }
 
     /// Path within the project scope. Non-worktree paths are ALWAYS allowed, to avoid

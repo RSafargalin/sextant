@@ -11,7 +11,8 @@ public struct StoreCandidate: Sendable, Equatable {
     public let origin: String?
     public let unitCount: Int
     public let modified: Date?
-    /// Why this store cannot be used, when it cannot. `nil` means it is a candidate.
+    /// Why this store is not read, when it is not: it cannot be read, or a rule set it aside.
+    /// `nil` means it is a candidate.
     public let rejection: String?
     /// How much of the project this store was built from. Measured only where there is a decision
     /// to make or explain — reading every unit is not free, and with one candidate it buys nothing.
@@ -36,6 +37,11 @@ public struct StoreCandidate: Sendable, Equatable {
     }
 
     public var isUsable: Bool { rejection == nil }
+
+    public func settingAside(_ reason: String) -> StoreCandidate {
+        StoreCandidate(path: path, origin: origin, unitCount: unitCount, modified: modified,
+                       rejection: reason, coverage: coverage)
+    }
 
     /// Units under `v*/units` — the size of what the store holds. A directory listing, not a scan.
     public static func unitCount(ofStore path: String) -> Int {
@@ -168,8 +174,148 @@ public enum StorePolicy: String, Sendable, CaseIterable {
     public static var known: String { allCases.map(\.rawValue).joined(separator: ", ") }
 }
 
+/// Which stores answer, and by what: a policy, the rule that a store `sextant index` built goes
+/// first, or the fact that only one store was left.
+public struct StoreResolution: Sendable {
+    /// Every candidate, with the reason each one that is not read was set aside.
+    public let candidates: [StoreCandidate]
+    /// The stores to open. Empty when there is nothing usable, or when several remain and no
+    /// policy says which.
+    public let chosen: [StoreCandidate]
+    /// The explicit policy in force, if any.
+    public let policy: StorePolicy?
+    /// Whether the store `sextant index` built was chosen over others by that rule alone.
+    public let decidedByOwnStoreRule: Bool
+
+    /// Several stores remain and no policy says which: nothing is read rather than guessed.
+    public var needsPolicy: Bool { chosen.isEmpty && candidates.filter(\.isUsable).count > 1 }
+
+    /// How many usable stores the rule set aside.
+    public var setAsideByOwnStoreRule: Int {
+        candidates.filter { $0.rejection == StoreSelection.ownStoreRuleReason }.count
+    }
+}
+
 /// Applies a policy to the candidates and says, in words, what it did and why.
 public enum StoreSelection {
+    /// The rule in words, as `sextant store` and every explanation state it.
+    public static let ownStoreRule = "a store built by `sextant index` answers ahead of stores an ordinary "
+        + "build left in `.build`; an explicit store policy overrides this"
+
+    /// Why the rule set a store aside.
+    public static let ownStoreRuleReason = "an ordinary build's store — the one `sextant index` built answers "
+        + "first (an explicit store policy overrides)"
+
+    /// The whole decision, in order:
+    /// 0. Of each build tree only `sextant index` writes, only the store it wrote last takes part —
+    ///    with or without a policy: the others are what earlier runs left in the same tree.
+    /// 1. With no explicit policy, a usable store `sextant index` built answers — in a package's own
+    ///    build tree, or the umbrella it builds in the cache for a project of several packages —
+    ///    and the stores an ordinary build or an editor left are set aside. Only that tool writes
+    ///    it, so it is the one whose contents are known.
+    /// 2. With no explicit policy, of the SwiftPM stores of one package that remain, only the
+    ///    configuration built last takes part: debug and release are different builds of
+    ///    different code.
+    /// 3. One store left needs no policy. Several are measured with `measure` (coverage, where a
+    ///    reader needs it to decide), then the policy picks; without one, nothing is picked.
+    ///
+    /// An explicit policy is applied to every usable candidate that step 0 leaves: neither rule 1
+    /// nor rule 2 runs before it, so neither can remove the store the policy would have chosen.
+    public static func resolve(_ candidates: [StoreCandidate], policy: StorePolicy?,
+                               measure: (StoreCandidate) -> StoreCandidate = { $0 }) -> StoreResolution {
+        var all = restrictingToLastWrittenInOwnTree(candidates)
+        var decidedByRule = false
+        if policy == nil {
+            let usable = all.filter(\.isUsable)
+            let own = usable.filter { IndexStoreLocator.isBuiltBySextant(storePath: $0.path) }
+            if !own.isEmpty, own.count < usable.count {
+                decidedByRule = true
+                all = all.map { candidate in
+                    candidate.isUsable && !IndexStoreLocator.isBuiltBySextant(storePath: candidate.path)
+                        ? candidate.settingAside(ownStoreRuleReason) : candidate
+                }
+            }
+            all = restrictingToLastBuiltConfiguration(all)
+        }
+        if all.filter(\.isUsable).count > 1 { all = all.map { $0.isUsable ? measure($0) : $0 } }
+        let usable = all.filter(\.isUsable)
+        let chosen: [StoreCandidate]
+        if usable.count <= 1 {
+            chosen = usable
+        } else if let policy {
+            chosen = choose(from: all, policy: policy)
+        } else {
+            chosen = []
+        }
+        return StoreResolution(candidates: all, chosen: chosen, policy: policy,
+                               decidedByOwnStoreRule: decidedByRule && !chosen.isEmpty)
+    }
+
+    /// Why a store in a tree `sextant index` builds was set aside for another one in the same tree.
+    public static let earlierOwnBuildReason = "an earlier build in the same `sextant index` build tree "
+        + "(another layout or configuration) — each run rebuilds that tree, and the store it wrote last is its current one"
+
+    /// A build tree only `sextant index` writes — a package's own, or the umbrella in the cache —
+    /// holds one current store: every run rebuilds it, so a second store there, in the other build
+    /// system's layout or another configuration, is what an earlier run left. Of each such tree only
+    /// the store whose units were written last takes part, whatever the policy, and the others
+    /// are named as left out. Ties go to the path that sorts first.
+    static func restrictingToLastWrittenInOwnTree(_ candidates: [StoreCandidate]) -> [StoreCandidate] {
+        let byTree = Dictionary(grouping: candidates.filter { $0.isUsable && ownBuildTree(ofStorePath: $0.path) != nil },
+                                by: { ownBuildTree(ofStorePath: $0.path) ?? "" })
+        var current: Set<String> = []
+        for stores in byTree.values {
+            let newest = stores.max {
+                ($0.modified ?? .distantPast) != ($1.modified ?? .distantPast)
+                    ? ($0.modified ?? .distantPast) < ($1.modified ?? .distantPast)
+                    : $0.path > $1.path
+            }
+            if let newest { current.insert(newest.path) }
+        }
+        return candidates.map { candidate in
+            guard candidate.isUsable, ownBuildTree(ofStorePath: candidate.path) != nil,
+                  !current.contains(candidate.path) else { return candidate }
+            return candidate.settingAside(earlierOwnBuildReason)
+        }
+    }
+
+    /// The build tree a store `sextant index` built lies in: `<package>/.build/sextant-index/`, or
+    /// the umbrella's `.build/`. nil for a store anything else writes.
+    static func ownBuildTree(ofStorePath path: String) -> String? {
+        guard IndexStoreLocator.isBuiltBySextant(storePath: path) else { return nil }
+        if let range = path.range(of: "/.build/\(IndexStoreLocator.indexBuildDirectoryName)/") {
+            return String(path[..<range.upperBound])
+        }
+        return path.range(of: "/.build/").map { String(path[..<$0.upperBound]) }
+    }
+
+    /// Debug and release of one package are different builds of different code; mixing them
+    /// would answer about a configuration nobody asked for. Of each package's SwiftPM stores only
+    /// the configuration whose units were written last takes part, and the other is named as
+    /// left out. Stores of other layouts (Xcode's) are not touched.
+    static func restrictingToLastBuiltConfiguration(_ candidates: [StoreCandidate]) -> [StoreCandidate] {
+        var winning: [String: String] = [:]
+        let byPackage = Dictionary(grouping: candidates.filter { $0.isUsable && configuration(ofStorePath: $0.path) != nil },
+                                   by: { $0.origin ?? "" })
+        for (package, stores) in byPackage where stores.count > 1 {
+            let newest = stores.max { ($0.modified ?? .distantPast) < ($1.modified ?? .distantPast) }
+            if let newest, let configuration = configuration(ofStorePath: newest.path) { winning[package] = configuration }
+        }
+        return candidates.map { candidate in
+            guard candidate.isUsable, let configuration = configuration(ofStorePath: candidate.path),
+                  let built = winning[candidate.origin ?? ""], configuration != built else { return candidate }
+            return candidate.settingAside("another configuration than the one built last (\(built))")
+        }
+    }
+
+    /// `debug` or `release`, from the directory that holds `index/store` — spelled in lower case
+    /// by one build system and capitalised by the other. nil for a store of another layout.
+    static func configuration(ofStorePath path: String) -> String? {
+        guard path.hasSuffix("/index/store") else { return nil }
+        return URL(fileURLWithPath: path).deletingLastPathComponent().deletingLastPathComponent()
+            .lastPathComponent.lowercased()
+    }
+
     /// The stores to open. An empty result means there is nothing usable.
     public static func choose(from candidates: [StoreCandidate], policy: StorePolicy) -> [StoreCandidate] {
         let usable = candidates.filter(\.isUsable)
@@ -203,22 +349,39 @@ public enum StoreSelection {
     /// and why. Printed with every answer — a choice nobody can see is a choice nobody can correct.
     public static func explanation(candidates: [StoreCandidate], chosen: [StoreCandidate],
                                    policy: StorePolicy, shorten: (String) -> String) -> [String] {
+        explanation(of: StoreResolution(candidates: candidates, chosen: chosen, policy: policy,
+                                        decidedByOwnStoreRule: false), shorten: shorten)
+    }
+
+    public static func explanation(of resolution: StoreResolution, shorten: (String) -> String) -> [String] {
+        let candidates = resolution.candidates
         guard candidates.count > 1 || candidates.contains(where: { !$0.isUsable }) else { return [] }
+        let chosen = resolution.chosen
         let chosenPaths = Set(chosen.map(\.path))
         // Where every candidate came from the same build directory, saying so under each of them
         // is noise; where they differ, it is the whole point.
         let showOrigin = Set(candidates.compactMap(\.origin)).count > 1
-        var lines = ["ℹ index stores: \(candidates.count) candidate(s), policy `\(policy.rawValue)`:"]
+        let decidedBy = resolution.policy.map { "policy `\($0.rawValue)`" }
+            ?? (resolution.decidedByOwnStoreRule ? "no store policy set, so the rule decides: \(ownStoreRule)" : "no store policy set")
+        var lines = ["ℹ index stores: \(candidates.count) candidate(s), \(decidedBy):"]
         for candidate in candidates.sorted(by: { ($0.modified ?? .distantPast) > ($1.modified ?? .distantPast) }) {
             let mark = chosenPaths.contains(candidate.path) ? "→ using" : "  left  "
             let facts = describe(candidate)
-            let why = candidate.rejection.map { " — \($0)" }
-                ?? (chosenPaths.contains(candidate.path) ? "" : " — \(leftOutReason(candidate, chosen: chosen, policy: policy))")
+            let why = reasonNotRead(candidate, in: resolution).map { " — \($0)" } ?? ""
             lines.append("   \(mark) \(shorten(candidate.path))  [\(facts)]\(why)")
             if let writer = writer(ofPath: candidate.path) { lines.append("            \(writer)") }
             if showOrigin, let origin = candidate.origin { lines.append("            built from \(shorten(origin))") }
         }
         return lines
+    }
+
+    /// Why `candidate` is not read under `resolution`, in the words every explanation uses; nil for
+    /// a store that is read, and for a usable one left only because no policy chose between several.
+    public static func reasonNotRead(_ candidate: StoreCandidate, in resolution: StoreResolution) -> String? {
+        if let rejection = candidate.rejection { return rejection }
+        guard let policy = resolution.policy, !resolution.chosen.contains(where: { $0.path == candidate.path })
+        else { return nil }
+        return leftOutReason(candidate, chosen: resolution.chosen, policy: policy)
     }
 
     /// What to print when several stores are usable and nobody has chosen a policy. The tool does
@@ -257,12 +420,19 @@ public enum StoreSelection {
     static func leftOutReason(_ candidate: StoreCandidate, chosen: [StoreCandidate], policy: StorePolicy) -> String {
         switch policy {
         case .recency:
+            if let mine = candidate.modified, chosen.contains(where: { $0.modified == mine }) {
+                return "as recent as the store read — the tie goes to the path that sorts last "
+                    + "(`union` or `coverage` would weigh it differently)"
+            }
             return "not the most recent (`union` or `coverage` would weigh it differently)"
         case .coverage:
             guard let mine = candidate.coverage else {
                 return "coverage not measurable, so it cannot win on it (`recency` would use its timestamp)"
             }
             let best = chosen.compactMap(\.coverage).map(\.covered).max() ?? 0
+            guard mine.covered < best else {
+                return "covers as much of the project (\(mine.covered) files) — the tie goes to the newer store"
+            }
             return "covers less of the project (\(mine.covered) files against \(best))"
         case .union:
             return "not usable"
@@ -278,9 +448,32 @@ public enum StoreSelection {
     /// which store is theirs and which one an editor keeps for itself.
     public static func writer(ofPath path: String) -> String? {
         if path.contains("/.build/index-build/") { return "sourcekit-lsp's own index, filled in the background" }
+        if IndexBuild.isUmbrellaStore(path) {
+            return "written by `sextant index`, as the umbrella of the project's packages (in the cache)"
+        }
+        if IndexStoreLocator.isBuiltBySextant(storePath: path) {
+            return "written by `sextant index`, in a build tree of its own"
+        }
         if path.contains("/Index.noindex/DataStore") { return "Xcode's own index" }
         return nil
     }
+
+    /// What refreshes the stores an answer was read from, as advice a reader can follow. A store
+    /// `sextant index` built — in a build tree of its own, or the umbrella in the cache — is
+    /// refreshed only by running it again: an ordinary build writes somewhere else. Xcode's own
+    /// index is refreshed by building the project. For anything else the tool cannot name the
+    /// writer, and says so.
+    public static func refreshAdvice(forStores paths: [String]) -> String {
+        if !paths.isEmpty, paths.allSatisfy({ IndexStoreLocator.isBuiltBySextant(storePath: $0) }) {
+            return "run `sextant index`"
+        }
+        if !paths.isEmpty, paths.allSatisfy({ $0.contains("/Index.noindex/DataStore") }) {
+            return xcodeRefreshAdvice
+        }
+        return "run `sextant index`, or rebuild whatever wrote this store"
+    }
+
+    static let xcodeRefreshAdvice = "rebuild the project (an ordinary build updates the index) or run `sextant index`"
 
     static func describe(_ candidate: StoreCandidate) -> String {
         var parts: [String] = []

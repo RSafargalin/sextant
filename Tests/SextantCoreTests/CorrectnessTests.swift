@@ -172,6 +172,17 @@ struct MCPToolsTests {
         }
     }
 
+    @Test("Which tools need a scope and which carry the index label is declared with the tools")
+    func traitsAreDeclaredWithTheTools() {
+        #expect(MCPTools.names(with: .readsArea) == ["repo_map", "structural_search", "lint", "api", "changed"])
+        #expect(MCPTools.names(with: .answersFromIndex) == [
+            "context", "body", "blast_radius", "who_defines", "find_references", "find_callers",
+            "list_implementations", "call_hierarchy", "api", "repo_map",
+        ])
+        // Traits are not part of the wire format.
+        for tool in MCPTools.definitions() { #expect(Set(tool.keys) == ["name", "description", "inputSchema", "annotations"]) }
+    }
+
     @Test("Server instructions are assembled from definitions, so the lists cannot drift")
     func instructionsListEveryTool() {
         let instructions = MCPTools.instructions()
@@ -196,6 +207,11 @@ struct ProjectScopeTests {
         #expect(ProjectScope.resolve(root: root.path, scope: "Sources/Feature") == .resolved(nested.resolvingSymlinksInPath().standardizedFileURL.path))
         #expect(ProjectScope.resolve(root: root.path, scope: "../..") == .outsideProject)
         #expect(ProjectScope.resolve(root: root.path, scope: "Sources/Missing") == .missingDirectory)
+        try "struct A {}\n".write(to: nested.appendingPathComponent("A.swift"), atomically: true, encoding: .utf8)
+        #expect(ProjectScope.resolve(root: root.path, scope: "Sources/Feature/A.swift") == .notADirectory)
+        // An absolute scope names the directory it spells: outside the project is said as such.
+        #expect(ProjectScope.resolve(root: root.path, scope: "/etc") == .outsideProject)
+        #expect(ProjectScope.resolve(root: root.path, scope: nested.path) == .resolved(nested.resolvingSymlinksInPath().standardizedFileURL.path))
     }
 }
 
@@ -226,6 +242,35 @@ struct PageRankTests {
     @Test("An empty graph gives an empty result")
     func emptyGraph() {
         #expect(PageRank.scores(nodes: [], edges: []).isEmpty)
+    }
+
+    /// The map is cached by clients and diffed by users, so the same tree must give the same bytes.
+    /// Hash-table iteration order differs between runs; the order nodes and edges arrive in stands
+    /// for it here, where one process has one order.
+    @Test("The same graph gives the same scores to the last bit, whatever order it arrives in")
+    func scoresDoNotDependOnOrder() {
+        let nodes = (0..<60).map { "Sources/File\($0).swift" }
+        var edges: [(from: String, to: String)] = []
+        for index in 0..<60 where index % 7 != 0 {
+            edges.append((nodes[index], nodes[(index * 13 + 5) % 60]))
+            edges.append((nodes[index], nodes[(index * 31 + 2) % 60]))
+            if index % 3 == 0 { edges.append((nodes[index], nodes[(index + 1) % 60])) }
+        }
+        let forward = PageRank.scores(nodes: nodes, edges: edges)
+        let backward = PageRank.scores(nodes: nodes.reversed(), edges: edges.reversed())
+        let shuffled = PageRank.scores(nodes: nodes.enumerated().sorted { ($0.offset * 17) % 60 < ($1.offset * 17) % 60 }.map(\.element),
+                                       edges: edges.enumerated().sorted { ($0.offset * 11) % edges.count < ($1.offset * 11) % edges.count }.map(\.element))
+        for node in nodes {
+            #expect(forward[node]!.bitPattern == backward[node]!.bitPattern, "\(node)")
+            #expect(forward[node]!.bitPattern == shuffled[node]!.bitPattern, "\(node)")
+        }
+    }
+
+    @Test("Files with equal scores are ranked by path")
+    func tiesAreBrokenByName() {
+        let scores = ["b.swift": 0.25, "a.swift": 0.25, "c.swift": 0.5]
+        #expect(PageRank.ranked(["b.swift", "a.swift", "c.swift"], scores: scores) { $0 } == ["c.swift", "a.swift", "b.swift"])
+        #expect(PageRank.ranked(["a.swift", "b.swift", "c.swift"], scores: scores) { $0 } == ["c.swift", "a.swift", "b.swift"])
     }
 }
 
@@ -300,6 +345,50 @@ struct ProjectConfigTests {
             Issue.record("a broken config is expected to be .invalid")
         }
         #expect(ProjectConfig.load(projectRoot: directory.path) == nil)
+    }
+
+    @Test("A cache limit that is not a number is named, not ignored without a word")
+    func cacheLimitProblemIsNamed() {
+        #expect(PersistentCacheLimit.problem(environment: ["SEXTANT_CACHE_MAX": "abc"])?.contains("'abc'") == true)
+        #expect(PersistentCacheLimit.problem(environment: ["SEXTANT_CACHE_MAX": "500"]) == nil)
+        // Zero and a negative number turned pruning off without a word; they are named, and the
+        // default is used.
+        for raw in ["0", "-5"] {
+            #expect(PersistentCacheLimit.problem(environment: ["SEXTANT_CACHE_MAX": raw])?.contains("'\(raw)'") == true)
+            #expect(PersistentCacheLimit.read(environment: ["SEXTANT_CACHE_MAX": raw]).files == PersistentCacheLimit.defaultFiles)
+        }
+        #expect(PersistentCacheLimit.problem(environment: [:]) == nil)
+    }
+
+    @Test("A raised value names the request and the value used; one at the minimum is left alone")
+    func raisedValueNamesTheChange() {
+        let raised = RaisedValue(50, minimum: 200, name: "--budget")
+        #expect(raised.value == 200)
+        #expect(raised.note == "--budget 50 is below the minimum of 200; 200 was used")
+        #expect(RaisedValue(200, minimum: 200, name: "--budget").note == nil)
+        #expect(RaisedValue(201, minimum: 200, name: "--budget").value == 201)
+        let lowered = TokenBudget.bounded(Int.max, minimum: 200, name: "--budget")
+        #expect(lowered.value == TokenBudget.maximum)
+        #expect(lowered.note == "--budget \(Int.max) is above the maximum of \(TokenBudget.maximum); \(TokenBudget.maximum) was used")
+        #expect(TokenBudget.characters(Int.max) == Int.max)
+    }
+
+    @Test("A number the matching flag would refuse is named, not clamped or used as it is")
+    func outOfRangeNumbersAreNamed() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sextant-cfg-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent(".sextant.json")
+        for (text, reason) in [(#"{"maxFiles": 0}"#, "maxFiles: 0 is out of range; expected a positive integer"),
+                               (#"{"budget": -1}"#, "budget: -1 is out of range; expected a positive integer")] {
+            try text.write(to: file, atomically: true, encoding: .utf8)
+            guard case .invalid(let found) = ProjectConfig.read(projectRoot: directory.path) else {
+                Issue.record("\(text) was accepted"); continue
+            }
+            #expect(found == reason)
+        }
+        try #"{"maxFiles": 1, "budget": 1}"#.write(to: file, atomically: true, encoding: .utf8)
+        #expect(ProjectConfig.load(projectRoot: directory.path)?.maxFiles == 1)
     }
 }
 
@@ -384,7 +473,10 @@ struct DeclarationNameTests {
         // init and subscript are glued to `(` and are special; case comes with a list.
         #expect(Declaration(kind: .initializer, header: "init(x: Int)", access: .public).name == "init")
         #expect(Declaration(kind: .subscriptKind, header: "subscript(index: Int) -> Int", access: .public).name == "subscript")
-        #expect(Declaration(kind: .caseKind, header: "case a, b", access: .public).name == "a")
+        #expect(Declaration(kind: .caseKind, header: "case a, b", access: .public).name == "a, b")
+        #expect(Declaration(kind: .caseKind, header: "case leaf, node(Tree, Tree), raw = 1", access: .public).name == "leaf, node, raw")
+        let extracted = SwiftDeclarationExtractor.declarations(source: "enum E { case a, b(x: Int) }").first?.members.first
+        #expect(extracted?.name == "a, b")
     }
 }
 
@@ -399,6 +491,20 @@ struct DeclarationDiffTests {
         #expect(result.removed.map { $0.name } == ["C"])
         #expect(result.changed.map { $0.new.name } == ["f"])   // the signature of f changed
         #expect(!result.isEmpty)
+    }
+
+    /// An extension's header names only the type it extends, so `+ extension Foo` alone said
+    /// nothing of what was added.
+    @Test("An extension added or removed whole lists its members after it")
+    func wholeExtensionListsItsMembers() {
+        let old = DeclarationDiff.declarations(fromSource: "struct Foo {}\nextension Bar { func gone() {} }")
+        let new = DeclarationDiff.declarations(fromSource: "struct Foo {}\nextension Foo: Equatable {\n    func a() {}\n    var b: Int { 0 }\n}")
+        let result = DeclarationDiff.compare(old: old, new: new)
+        #expect(result.added.map(\.header) == ["extension Foo: Equatable", "Foo.func a()", "Foo.var b: Int { get }"])
+        #expect(result.removed.map(\.header) == ["extension Bar", "Bar.func gone()"])
+        // An extension that stays compares its members as before, one by one.
+        let grown = DeclarationDiff.declarations(fromSource: "struct Foo {}\nextension Bar { func gone() {}\n func more() {} }")
+        #expect(DeclarationDiff.compare(old: old, new: grown).added.map(\.header) == ["Bar.func more()"])
     }
 
     @Test("Overloads: an added overload is visible, with no false changed")
@@ -555,6 +661,33 @@ struct ChangedSwiftFilesTests {
         do { try process.run() } catch { return -1 }
         process.waitUntilExit()
         return process.terminationStatus
+    }
+
+    @Test("A tracked source deleted from the working tree and not yet committed is not listed")
+    func uncommittedDeletionIsNotListed() throws {
+        let repo = FileManager.default.temporaryDirectory.appendingPathComponent("sextant-deleted-\(UUID().uuidString)")
+        let sources = repo.appendingPathComponent("Sources/A")
+        try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: repo) }
+        try "struct Kept {}\n".write(to: sources.appendingPathComponent("Kept.swift"), atomically: true, encoding: .utf8)
+        try "struct Gone {}\n".write(to: sources.appendingPathComponent("Gone.swift"), atomically: true, encoding: .utf8)
+        try "int gone;\n".write(to: sources.appendingPathComponent("gone.c"), atomically: true, encoding: .utf8)
+        git(["init", "-q"], in: repo.path)
+        git(["add", "."], in: repo.path)
+        git(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], in: repo.path)
+        try FileManager.default.removeItem(at: sources.appendingPathComponent("Gone.swift"))
+        try FileManager.default.removeItem(at: sources.appendingPathComponent("gone.c"))
+        SwiftSources.clearFileListMemo()
+
+        let listed = SwiftSources.files(under: repo, includeTests: true, extensions: SwiftSources.indexedExtensions)
+        #expect(listed.map(\.lastPathComponent) == ["Kept.swift"])
+        // A build tree that `.gitignore` forgot is not a set of changed sources either.
+        let buildTree = repo.appendingPathComponent(".build/sextant-index/checkouts/Dep")
+        try FileManager.default.createDirectory(at: buildTree, withIntermediateDirectories: true)
+        try "struct Dep {}\n".write(to: buildTree.appendingPathComponent("Dep.swift"), atomically: true, encoding: .utf8)
+        let changed = try #require(SwiftSources.changedFiles(root: repo.path, from: "HEAD", to: nil))
+        #expect(!changed.swift.contains { $0.hasPrefix(".build/") }, "\(changed.swift)")
+        #expect(CompilationDatabase.compilableSources(projectRoot: repo.path, includeTests: true).isEmpty)
     }
 
     @Test("Paths come from the repository root, the working copy is read from topLevel, and a non-ASCII name survives")

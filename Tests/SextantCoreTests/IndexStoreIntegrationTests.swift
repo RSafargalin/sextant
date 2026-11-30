@@ -14,23 +14,17 @@ struct IndexStoreIntegrationTests {
             .appendingPathComponent("Fixtures/IndexFixture")
     }
 
-    @Test("build → defs/refs/impls against a real index store")
+    @Test("build → defs/refs/impls against a real index store",
+          .enabled(if: BuildProducts.indexStoreLibrary != nil, "no libIndexStore beside the toolchain's swiftc"))
     func endToEnd() throws {
         let fixture = Self.fixture
-        guard FileManager.default.fileExists(atPath: fixture.appendingPathComponent("Package.swift").path) else { return }
-        guard let swiftc = run("/usr/bin/xcrun", ["--find", "swiftc"]) else { return }
-        let library = (swiftc as NSString).deletingLastPathComponent.replacingOccurrences(of: "/bin", with: "/lib") + "/libIndexStore.dylib"
-        guard FileManager.default.fileExists(atPath: library) else { return }
+        try #require(FileManager.default.fileExists(atPath: fixture.appendingPathComponent("Package.swift").path),
+                     "the fixture package is missing")
+        let library = try #require(BuildProducts.indexStoreLibrary)
 
         _ = run("/usr/bin/env", ["swift", "build", "--enable-index-store", "--package-path", fixture.path])
 
-        let build = fixture.appendingPathComponent(".build")
-        var storePath: String?
-        for triple in (try? FileManager.default.contentsOfDirectory(atPath: build.path)) ?? [] {
-            let candidate = build.appendingPathComponent("\(triple)/debug/index/store").path
-            if FileManager.default.fileExists(atPath: candidate) { storePath = candidate }
-        }
-        let store = try #require(storePath, "the index store was not built")
+        let store = try #require(BuildProducts.indexStore(under: fixture), "the index store was not built")
 
         let databasePath = FileManager.default.temporaryDirectory.appendingPathComponent("sextant-fixture-\(UUID().uuidString)").path
         let index = try IndexStore(storePath: store, libraryPath: library, databasePath: databasePath)

@@ -25,6 +25,7 @@ struct StoreSelectionTests {
             try manager.createDirectory(
                 at: store.appendingPathComponent("v5/units"), withIntermediateDirectories: true
             )
+            try Data("unit".utf8).write(to: store.appendingPathComponent("v5/units/Main.o-HASH"))
             paths[configuration] = store.path
         }
 
@@ -45,7 +46,7 @@ struct StoreSelectionTests {
         let (root, debug, release) = try makePackage()
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let stores = IndexStoreLocator.usableStorePaths(under: root)
+        let stores = StoreSelection.resolve(IndexStoreLocator.candidates(under: root), policy: nil).chosen.map(\.path)
         #expect(stores == [debug])
         #expect(!stores.contains(release))
     }
@@ -57,7 +58,7 @@ struct StoreSelectionTests {
         try FileManager.default.removeItem(atPath: debug + "/v5/units")
 
         // Only release remains — an empty debug store does not quietly pass itself off as fresh.
-        #expect(IndexStoreLocator.usableStorePaths(under: root) == [release])
+        #expect(StoreSelection.resolve(IndexStoreLocator.candidates(under: root), policy: nil).chosen.map(\.path) == [release])
     }
 
     @Test("Store freshness is read from the units, not the directory")
@@ -80,6 +81,8 @@ struct StoreSelectionTests {
                 == "sourcekit-lsp's own index, filled in the background")
         #expect(StoreSelection.writer(ofPath: "/Users/x/Library/Developer/Xcode/DerivedData/App-abc/Index.noindex/DataStore")
                 == "Xcode's own index")
+        #expect(StoreSelection.writer(ofPath: "/repo/.build/sextant-index/out/Products/Debug/index/store")
+                == "written by `sextant index`, in a build tree of its own")
         // An ordinary build's store gets no label: the reader's own build needs no explanation,
         // and a line under every candidate would bury the one that does.
         #expect(StoreSelection.writer(ofPath: "/repo/.build/x86_64-apple-macosx/debug/index/store") == nil)

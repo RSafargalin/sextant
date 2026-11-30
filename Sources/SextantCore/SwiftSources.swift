@@ -34,23 +34,113 @@ public enum SwiftSources {
     /// nil means the directory is not under git (falls back to FileManager). Works in a git worktree.
     /// Extra safety: `.build/` and `checkouts/` are dropped in case vendored code is not ignored.
     static func gitSwiftFiles(under root: URL, includeTests: Bool, extensions: [String] = ["swift"]) -> [URL]? {
-        let suffixes = extensions.map { ".\($0)" }
+        gitListing(under: root, includeTests: includeTests, extensions: extensions)?.files
+    }
+
+    /// The git list, with the directories it held sources in that the walk leaves out.
+    static func gitListing(under root: URL, includeTests: Bool, extensions: [String]) -> Listing? {
         let pathspecs = extensions.map { "*.\($0)" }
         guard let output = runGit(["-C", root.path, "ls-files", "-z",
                                    "--cached", "--others", "--exclude-standard", "--"] + pathspecs) else { return nil }
-        var result: [URL] = []
-        for piece in output.split(separator: "\0") {
-            let name = String(piece)
-            guard suffixes.contains(where: name.hasSuffix) else { continue }
-            let components = name.split(separator: "/").map(String.init)
-            guard let last = components.last, !last.hasPrefix(".") else { continue }
-            // The same filtering as in FileManager mode (shouldSkip): dot directories
-            // (.claude, .build, …) and vendored code. We do not rely on the project ignoring them.
-            if components.dropLast().contains(where: { $0.hasPrefix(".") || skippedDirectories.contains($0) }) { continue }
-            if !includeTests, last.hasSuffix("Tests.swift") { continue }
-            result.append(root.appendingPathComponent(name))
+        var listing = listing(of: output, root: root, extensions: extensions, includeTests: includeTests)
+        listing.skipped.formUnion(submodules(under: root))
+        return listing
+    }
+
+    /// Files a walk found, and the skipped directories (relative to the root) that held sources.
+    struct Listing {
+        var files: [URL]
+        var skipped: Set<String>
+    }
+
+    /// Splits a NUL-separated path list into the project's files and the skipped directories.
+    private static func listing(of output: String, root: URL, extensions: [String], includeTests: Bool) -> Listing {
+        let suffixes = extensions.map { ".\($0)" }
+        var files: [URL] = []
+        var skipped: Set<String> = []
+        for path in output.split(separator: "\0").map(String.init) {
+            if isListedSource(path, suffixes: suffixes, includeTests: includeTests) {
+                // git lists a tracked file deleted from the working tree until the deletion is
+                // committed; it is not there to read.
+                let file = root.appendingPathComponent(path)
+                guard FileManager.default.fileExists(atPath: file.path) else { continue }
+                files.append(file)
+            } else if let directory = skippedDirectory(of: path, suffixes: suffixes, includeTests: includeTests) {
+                skipped.insert(directory)
+            }
         }
-        return result
+        return Listing(files: files, skipped: skipped)
+    }
+
+    /// The vendored or build directory a source sits in, when that is the only reason the walk
+    /// leaves it out. Hidden directories are not named: nobody keeps sources in `.build`.
+    static func skippedDirectory(of relativePath: String, suffixes: [String], includeTests: Bool) -> String? {
+        guard suffixes.contains(where: relativePath.hasSuffix) else { return nil }
+        let components = relativePath.split(separator: "/").map(String.init)
+        guard let last = components.last, !last.hasPrefix("."),
+              includeTests || !last.hasSuffix("Tests.swift") else { return nil }
+        let directories = components.dropLast()
+        guard !directories.contains(where: { $0.hasPrefix(".") }),
+              let index = directories.firstIndex(where: { skippedDirectories.contains($0) }) else { return nil }
+        return directories[...index].joined(separator: "/")
+    }
+
+    /// Submodule paths declared in the root's `.gitmodules` that are checked out. git lists a
+    /// submodule as one entry, never its files, so without this its sources vanish unnamed.
+    static func submodules(under root: URL) -> Set<String> {
+        guard let text = try? String(contentsOf: root.appendingPathComponent(".gitmodules"), encoding: .utf8)
+        else { return [] }
+        var paths: Set<String> = []
+        for line in text.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2, parts[0] == "path", !parts[1].isEmpty else { continue }
+            var isDirectory: ObjCBool = false
+            let url = root.appendingPathComponent(parts[1])
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue,
+               let contents = try? FileManager.default.contentsOfDirectory(atPath: url.path), !contents.isEmpty {
+                paths.insert(parts[1])
+            }
+        }
+        return paths
+    }
+
+    /// Whether a path git lists, relative to the root, is one of the project's files. The same
+    /// filtering as in FileManager mode (shouldSkip): dot directories (.claude, .build, …) and
+    /// vendored code. We do not rely on the project ignoring them.
+    static func isListedSource(_ relativePath: String, suffixes: [String], includeTests: Bool) -> Bool {
+        guard suffixes.contains(where: relativePath.hasSuffix) else { return false }
+        let components = relativePath.split(separator: "/").map(String.init)
+        guard let last = components.last, !last.hasPrefix(".") else { return false }
+        if components.dropLast().contains(where: { $0.hasPrefix(".") || skippedDirectories.contains($0) }) { return false }
+        if !includeTests, last.hasSuffix("Tests.swift") { return false }
+        return true
+    }
+
+    /// Every extension the index covers: Swift and the C family.
+    public static let indexedExtensions = ["swift"] + IndexDeclarations.clangExtensions
+
+    /// Whether a path relative to the project root is a source the index is built from: a file
+    /// with an indexed extension, outside dot and vendored directories, and not a package
+    /// manifest — a manifest describes the build rather than being compiled into the store.
+    public static func isIndexedSource(relativePath: String) -> Bool {
+        isListedSource(relativePath, suffixes: indexedExtensions.map { ".\($0)" }, includeTests: true)
+            && !isPackageManifest(relativePath: relativePath)
+    }
+
+    /// `Package.swift` or a versioned `Package@swift-X.swift`, wherever it sits.
+    public static func isPackageManifest(relativePath: String) -> Bool {
+        let name = (relativePath as NSString).lastPathComponent
+        return name == "Package.swift" || (name.hasPrefix("Package@swift") && name.hasSuffix(".swift"))
+    }
+
+    /// The sources the index is built from, tests included and package manifests excluded: the
+    /// git list in a repository, otherwise the FileManager walk. Not memoised and not narrowed by
+    /// the user's exclusions — what the store holds does not depend on either.
+    public static func indexedSources(under root: URL) -> [URL] {
+        let found = gitSwiftFiles(under: root, includeTests: true, extensions: indexedExtensions)
+            ?? enumeratedFiles(under: root, includeTests: true, extensions: indexedExtensions)
+        return found.filter { !isPackageManifest(relativePath: $0.lastPathComponent) }
+            .sorted { $0.path < $1.path }
     }
 
     /// Changed source files between revisions (or against the working tree), plus the repository root.
@@ -109,7 +199,11 @@ public enum SwiftSources {
         // from the repository root, like diff (ls-files defaults to the current directory).
         if to == nil,
            let untracked = runGit(["-C", root, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--"] + pathspecs) {
-            files += untracked.split(separator: "\0").map(String.init).filter { name in suffixes.contains(where: name.hasSuffix) }
+            // An untracked file under a hidden directory (`.build/`, `.swiftpm/`) is a build's output
+            // or a tool's state, never a source the walk would list — even where `.gitignore` forgets it.
+            files += untracked.split(separator: "\0").map(String.init).filter { name in
+                suffixes.contains(where: name.hasSuffix) && !name.split(separator: "/").dropLast().contains { $0.hasPrefix(".") }
+            }
         }
         let unique = Array(Set(files)).sorted()
         return (topLevel, unique.filter { $0.hasSuffix(".swift") }, unique.filter { !$0.hasSuffix(".swift") }, renamedFrom)
@@ -122,17 +216,7 @@ public enum SwiftSources {
     }
 
     private static func runGit(_ arguments: [String]) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["git"] + arguments
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
-        return String(data: data, encoding: .utf8)
+        Command.successOutput("/usr/bin/env", ["git"] + arguments)
     }
 
     /// Per-process memo of the file list (root|includeTests → files), so the scale note and the
@@ -147,7 +231,32 @@ public enum SwiftSources {
     }
     private static let fileListMemo = FileListMemo()
 
-    public static func clearFileListMemo() { fileListMemo.clear() ; exclusionEffect.clear() }
+    public static func clearFileListMemo() { fileListMemo.clear() ; exclusionEffect.clear(); skippedEffect.clear() }
+
+    /// The directories the walks made so far left out although they hold sources, per root. A
+    /// project that keeps its real code in `vendor/` would otherwise get "no matches" and no hint.
+    private final class SkippedEffect: @unchecked Sendable {
+        private let lock = NSLock()
+        private var byRoot: [String: [String: Set<String>]] = [:]
+        func record(_ directories: Set<String>, root: String, walk: String) {
+            lock.withLock { byRoot[root, default: [:]][walk] = directories }
+        }
+        func clear() { lock.withLock { byRoot.removeAll() } }
+        func directories(root: String) -> Set<String> {
+            lock.withLock { byRoot[root]?.values.reduce(into: Set<String>()) { $0.formUnion($1) } ?? [] }
+        }
+    }
+    private static let skippedEffect = SkippedEffect()
+
+    /// Directories under the root, relative to it, that the walks made so far skipped although
+    /// they hold sources — vendored and build directories, and checked-out submodules. Sorted.
+    public static func skippedSourceDirectories(under root: URL) -> [String] {
+        let patterns = exclusions.current.patterns
+        return skippedEffect.directories(root: root.path)
+            // A directory the user excluded is not news to them; it is tested as the parent of an entry.
+            .filter { !patterns.exclude(relativePath: $0 + "/\u{1}") }
+            .sorted()
+    }
 
     /// How many files the exclusion patterns removed from the walks made so far, and which
     /// patterns are in force. An exclusion can empty an answer completely, and "nothing found" is
@@ -202,20 +311,42 @@ public enum SwiftSources {
         exclusions.set(patterns)
     }
 
+    /// What a walk bounded by `--max-files` counts: Swift and Objective-C, C and C++ files together.
+    public static let boundedExtensions = ["swift"] + IndexDeclarations.clangExtensions
+
     /// Every `.swift` file under the root: the git list in a repository, otherwise a FileManager walk. Memoised.
-    /// `limit` bounds how many files the caller will look at. The walk itself is not cut — the
-    /// full list is what says how much was left out — so the limit is applied to the returned
-    /// prefix and the total stays available through `count(under:)`.
+    /// `limit` bounds how many files the caller will look at. It is one bound over every language
+    /// the area commands read: the files of `boundedExtensions`, in one sorted order, are cut to
+    /// their first `limit`, and the files of `extensions` among them are returned — so Swift and
+    /// C-family readers given the same limit together read at most `limit` files. The walk itself
+    /// is not cut — the full list is what says how much was left out — and the total stays
+    /// available through `boundedCount(under:)`.
     public static func files(under root: URL, includeTests: Bool, extensions: [String] = ["swift"],
                              limit: Int? = nil) -> [URL] {
         let all = allFiles(under: root, includeTests: includeTests, extensions: extensions)
-        guard let limit, all.count > limit else { return all }
-        return Array(all.prefix(limit))
+        guard let limit else { return all }
+        let walk = boundedWalk(under: root, includeTests: includeTests)
+        guard walk.count > limit else { return all }
+        let read = Set(walk.prefix(limit).map(\.path))
+        return all.filter { read.contains($0.path) }
     }
 
     /// How many files a walk finds, whatever a caller intends to read of them.
     public static func count(under root: URL, includeTests: Bool, extensions: [String] = ["swift"]) -> Int {
         allFiles(under: root, includeTests: includeTests, extensions: extensions).count
+    }
+
+    /// How many files a walk bounded by `--max-files` counts toward its bound.
+    public static func boundedCount(under root: URL, includeTests: Bool) -> Int {
+        boundedWalk(under: root, includeTests: includeTests).count
+    }
+
+    /// The files a `--max-files` bound is counted over: those of `boundedExtensions`, without the
+    /// package manifests — a manifest describes the build and no area command reads it as a source,
+    /// so a slot given to one is a file nobody reads.
+    private static func boundedWalk(under root: URL, includeTests: Bool) -> [URL] {
+        allFiles(under: root, includeTests: includeTests, extensions: boundedExtensions)
+            .filter { !isPackageManifest(relativePath: $0.lastPathComponent) }
     }
 
     private static func allFiles(under root: URL, includeTests: Bool, extensions: [String] = ["swift"]) -> [URL] {
@@ -225,9 +356,11 @@ public enum SwiftSources {
         if let cached = fileListMemo.value(key) { return cached }
         // A repository answers for itself; a directory that is not one still gets git's own
         // gitignore rules, borrowed; only where git is unavailable does the plain walk run.
-        let discovered = gitSwiftFiles(under: root, includeTests: includeTests, extensions: extensions)
-            ?? borrowedGitFiles(under: root, includeTests: includeTests, extensions: extensions)
-            ?? enumeratedFiles(under: root, includeTests: includeTests, extensions: extensions)
+        let listing = gitListing(under: root, includeTests: includeTests, extensions: extensions)
+            ?? borrowedGitListing(under: root, includeTests: includeTests, extensions: extensions)
+            ?? enumeratedListing(under: root, includeTests: includeTests, extensions: extensions)
+        skippedEffect.record(listing.skipped, root: root.path, walk: key)
+        let discovered = listing.files
         // Sorted: when a walk is bounded by `--max-files`, the answer covers a prefix of this list,
         // and a prefix is only meaningful if the order is the same on every run. git already
         // returns its list sorted; the FileManager walk does not.
@@ -252,31 +385,26 @@ public enum SwiftSources {
     /// nil means git could not be borrowed (not installed, or the directory is unreadable), and
     /// the caller falls back to a plain walk.
     static func borrowedGitFiles(under root: URL, includeTests: Bool, extensions: [String]) -> [URL]? {
+        borrowedGitListing(under: root, includeTests: includeTests, extensions: extensions)?.files
+    }
+
+    static func borrowedGitListing(under root: URL, includeTests: Bool, extensions: [String]) -> Listing? {
         let gitDirectory = borrowedGitDirectory(for: root)
         if !FileManager.default.fileExists(atPath: gitDirectory.path) {
             try? FileManager.default.createDirectory(at: gitDirectory.deletingLastPathComponent(),
                                                      withIntermediateDirectories: true)
             guard runGit(["init", "-q", "--bare", gitDirectory.path]) != nil else { return nil }
         }
-        let suffixes = extensions.map { ".\($0)" }
+        if !FileManager.default.fileExists(atPath: gitDirectory.appendingPathComponent(CacheEviction.ownerFileName).path) {
+            CacheEviction.recordOwner(root.resolvingSymlinksInPath().standardizedFileURL.path, in: gitDirectory)
+        }
         let pathspecs = extensions.map { "*.\($0)" }
         // `--others --exclude-standard`: everything untracked that gitignore does not exclude —
         // in a work tree with an empty index, that is every file the user would consider theirs.
         guard let output = runGit(["--git-dir", gitDirectory.path, "--work-tree", root.path,
                                    "-C", root.path, "ls-files", "-z", "--others", "--exclude-standard",
                                    "--"] + pathspecs) else { return nil }
-
-        var result: [URL] = []
-        for piece in output.split(separator: "\0") {
-            let name = String(piece)
-            guard suffixes.contains(where: name.hasSuffix) else { continue }
-            let components = name.split(separator: "/").map(String.init)
-            guard let last = components.last, !last.hasPrefix(".") else { continue }
-            if components.dropLast().contains(where: { $0.hasPrefix(".") || skippedDirectories.contains($0) }) { continue }
-            if !includeTests, last.hasSuffix("Tests.swift") { continue }
-            result.append(root.appendingPathComponent(name))
-        }
-        return result
+        return listing(of: output, root: root, extensions: extensions, includeTests: includeTests)
     }
 
     /// The borrowed git dir for a project: in the cache, never inside the project. Writing a
@@ -288,26 +416,45 @@ public enum SwiftSources {
     }
 
     /// FileManager fallback for non-git directories: a walk that skips hidden and service directories.
-    private static func enumeratedFiles(under root: URL, includeTests: Bool, extensions: [String] = ["swift"]) -> [URL] {
+    static func enumeratedFiles(under root: URL, includeTests: Bool, extensions: [String] = ["swift"]) -> [URL] {
+        enumeratedListing(under: root, includeTests: includeTests, extensions: extensions).files
+    }
+
+    static func enumeratedListing(under root: URL, includeTests: Bool, extensions: [String]) -> Listing {
         guard let enumerator = FileManager.default.enumerator(
             at: root,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: []
-        ) else { return [] }
+        ) else { return Listing(files: [], skipped: []) }
 
         let ignored = ignoredDirectoryNames(under: root)
         var result: [URL] = []
+        var skipped: Set<String> = []
         for case let url as URL in enumerator {
             let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
             if isDirectory {
-                if shouldSkip(directory: url.lastPathComponent, ignored: ignored) { enumerator.skipDescendants() }
+                let name = url.lastPathComponent
+                if shouldSkip(directory: name, ignored: ignored) {
+                    enumerator.skipDescendants()
+                    if !name.hasPrefix("."), skippedDirectories.contains(name), holdsSource(url, extensions: extensions) {
+                        skipped.insert(relativePath(of: url, root: root))
+                    }
+                }
                 continue
             }
             guard extensions.contains(url.pathExtension), !url.lastPathComponent.hasPrefix(".") else { continue }
             if !includeTests, url.lastPathComponent.hasSuffix("Tests.swift") { continue }
             result.append(url)
         }
-        return result
+        return Listing(files: result, skipped: skipped)
+    }
+
+    /// Whether a directory holds at least one file with one of the extensions, at any depth.
+    private static func holdsSource(_ directory: URL, extensions: [String]) -> Bool {
+        guard let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil)
+        else { return false }
+        for case let url as URL in enumerator where extensions.contains(url.pathExtension) { return true }
+        return false
     }
 
     /// Whether the Swift file count exceeds a limit. Under git this is an exact count, memoised so

@@ -25,7 +25,7 @@ verbatim:
 
 ```console
 $ sextant context ProjectConfig
-[index: spm · 1 store(s) · fresh]
+[index: spm · 1 store(s) · fresh (compared against the snapshot taken by `sextant index`)]
 ── ProjectConfig  [struct]
    def: Sources/SextantCore/ProjectConfig.swift:4  public struct ProjectConfig: Codable, Sendable {
    usages: 12
@@ -37,7 +37,7 @@ $ sextant context ProjectConfig
    bases and protocols: Sendable
 
 $ sextant blast SourceLocation
-[index: spm · 1 store(s) · fresh]
+[index: spm · 1 store(s) · fresh (compared against the snapshot taken by `sextant index`)]
 ── blast radius: SourceLocation [struct]
    a change would touch: 9 files · 37 usages · 0 calls
      Sources/SextantCore/BlastRadius.swift
@@ -105,7 +105,7 @@ bodies there is `body`.
 
 ## Status
 
-Working CLI and MCP server, version 0.9.x. 27 commands:
+Working CLI and MCP server, version 0.10.x. 28 commands:
 
 | Command | What it does | Layer |
 |---|---|---|
@@ -113,14 +113,14 @@ Working CLI and MCP server, version 0.9.x. 27 commands:
 | `api` | public surface of a package (attributes, doc summaries) | syntax |
 | `search <pattern>` | structural search over the AST (`$X`, variadic `$$$`, statement patterns); Swift through its own parser, Objective-C/C/C++ through clang | syntax |
 | `lint` | structural hygiene rules (`--rules <json>` replaces the built-in set; `{"extends": "builtin"}` adds to it), across the same languages as `search` | syntax |
-| `refs` / `defs` / `callers` | usages / definition / call sites (callers account for protocol dispatch) | semantics |
+| `refs` / `defs` / `callers` | usages / definition / call sites (callers account for protocol dispatch; a property's callers are the calls of its getter and setter, said as such) | semantics |
 | `callees` | what a symbol calls (best effort: calls within the project) | semantics |
 | `impls` / `supertypes` | implementations and subtypes, bases and protocols of a type | semantics |
 | `hierarchy <symbol>` | transitive call graph (`--callees` / `--callers`, `--depth N`) | semantics |
 | `context <symbol>` | one-shot summary: definition, usages, callers, callees, hierarchy | semantics |
 | `blast <symbol>` | impact analysis: what a change to this symbol touches | semantics |
 | `body <symbol>` | full text of a declaration (signature and body) | semantics + syntax |
-| `construct <type>` | construction and injection sites (heuristic: `Type(`, or `[Type alloc]` in Objective-C) | heuristic |
+| `construct <type>` | construction and injection sites, each at `file:line:column` (heuristic: `Type(`, or `[Type alloc]` in Objective-C, judged at the reference's column) | heuristic |
 | `changed` | symbol-level git diff: what was added, removed, or changed signature; what it could not compare is named | syntax |
 | `golden` / `bench` | semantic regressions against a spec / latency and output volume | measurability |
 | `adoption` | how much code navigation went through sextant rather than grep, and what went past it | measurability |
@@ -128,14 +128,24 @@ Working CLI and MCP server, version 0.9.x. 27 commands:
 | `mcp` | MCP server (stdio) for Claude Code — the semantic layer as tools | integration |
 | `init` | set up a project: `.sextant.json`, registration in `.mcp.json`, and a check | integration |
 | `serve` | daemon with a warm index: cold CLI start 2.6s → 0.27s (measured on sextant itself) | integration |
+| `version` / `completion <shell>` | the version / a shell completion script (zsh or bash) | integration |
 | `store` | index stores in reach, and the policy that decides between them (`store use <policy>`) | diagnostics |
 | `doctor` | self-check of the setup (sources, libIndexStore, index store, freshness) | diagnostics |
-| `index` | build an index store and capture the C-family compile flags: SPM (`swift build`) or an app target (`--app`, xcodebuild) | build |
+| `index` | build an index store and capture the C-family compile flags: SPM (`swift build`, in a build tree of its own, `.build/sextant-index`) or an app target (`--app`, xcodebuild) | build |
 
 Shared flags, each on the commands it makes sense for: `--project <path>` (every command),
 `--json` (structured output, on every command that answers a query), `--reindex` (rebuild the
 index before the query), `--scope <subdirectory>` and `--max-files <N>` (`map`, `api`, `search`,
 `lint`). Run `sextant <command> --help` for the exact set. Defaults come from `.sextant.json`.
+
+A position is `file:line:column`, both 1-based, in every answer — text, `--json` and MCP alike.
+The column counts UTF-16 code units, the unit an LSP client uses by default: an emoji counts 2, a
+Cyrillic letter 1, a tab 1, so a column can be handed to an editor as it is. A position whose
+recorded line can no longer be read (a deleted file, say) states no column rather than a guess.
+
+Exit codes: `0` success; `1` a failure that is not a usage error (a build, a write, git, a check
+that found problems); `2` a usage error — a flag, a value or an argument the command does not
+understand.
 
 ### Big projects: a bounded answer, never a refusal
 
@@ -149,25 +159,96 @@ is named:
   The rest were not looked at — narrow with --scope <subdirectory>, or raise --max-files.
 ```
 
-The bound is a prefix of the file list in a fixed order, so two runs cover the same files. It used
+The bound is a prefix of the file list in a fixed order, so two runs cover the same files. It counts
+every file the command reads — Swift and Objective-C, C and C++ together, in one list — so clang's
+work is bounded too, and the "covered N of M" line counts the same files. A package manifest takes
+no slot: no area command reads it as a source. `changed` is not bounded
+by it: it reads only the files the diff names. It used
 to be a refusal instead, which answered a question about the first four thousand files with
 nothing at all.
 
 `api` is separate: a public surface is a contract, so it is **not** cut by default however large it
-is. `--budget <tokens>` bounds it when you want that, and the header then states what was left out
-(`⚠ truncated: 1384 file(s) with 13778 declaration(s) left out by --budget 6000 tok`). Over MCP the
-budget does have a default — an agent reads the answer into a context window.
+is. `--budget <tokens>` bounds the text output in whole files and the header names the number
+left out. The JSON output is bounded by `--max-files`. Over MCP the text budget has a default
+because an agent reads the answer into a context window.
+
+For changes to a Swift conditional-compilation expression, use `git diff` alongside `changed`.
+The Swift declaration diff can miss changes to an outer `#if` guarding a nested branch or `#else`.
+
+### Pattern syntax (`search`, `lint`)
+
+A pattern is one expression, statement or declaration, written as code with holes in it.
+`$Name` is a hole for one subtree; the same name used twice must bind the same text, whatever
+kind of position each occurrence is in. `$$$` (or `$$$Name`) absorbs any number of elements of a
+list — arguments, statements, parameters — and `{ $$$ }` as a type's body absorbs any members; one
+per list. In Swift a hole may stand:
+
+| Position | Example |
+|---|---|
+| expression | `try? $X.save()`, `$X == $X`, `"\($X)"` (an interpolation is an expression) |
+| type | `$X as! $T`, `$X as? $T`, `$X is $T`, `let $N: $T = $V`, `Array<$T>`, `func $F(a: $T) -> $R { $$$ }` — a generic specialization such as `Array<$T>` matches both the type (`let xs: Array<Int>`, `-> Array<String>`) and the expression (`Array<Int>()`); other patterns are read in one category only |
+| binding name | `let $X = $Y`, `var $X = $Y`, `if let $X = $Y { $$$ }`, `guard let $X = $Y else { $$$ }`, `for $X in $Y { $$$ }`, `{ $X in $$$ }`, `{ ($X: $T) in $$$ }` — a binding hole takes any pattern there, a tuple included |
+| catch clause | `catch let $E`, `catch $P { $$$ }` — a pattern may start with `catch`; without a body it accepts any body |
+| declaration name | `func $F() { $$$ }`, `class $C { $$$ }`, `struct $S: $P { $$$ }`, `enum $E { $$$ }`, `var $N: $T` |
+| parameter | `func $F($P) { $$$ }` is exactly one parameter, `func $F($$$) { $$$ }` any number; a `func` or `init` pattern without a body matches any body or none (`func $F($P)`), while its return type, if any, is compared as written |
+
+Operator expressions are matched with the compiler's grouping: SwiftParser leaves
+`y = a as! T` flat, so the pattern and every file are folded first by the standard precedences
+and those declared in the searched files — `$X * $Y` finds `b * c` in `a + b * c`, `$X as! $T`
+finds the cast inside an assignment. An expression with an operator of unknown precedence is
+compared as written, never folded on a guess, and its file is named; a pattern with one is
+refused.
+
+A declaration pattern constrains only what it states. Modifiers, attributes, a generic clause, an
+inheritance clause and a `where` clause it leaves out may be on the declaration or not:
+`struct $S { $$$ }` finds `public struct`, `@frozen struct`, `struct G<T>: P` alike, and
+`func $F($$$) -> $R { $$$ }` finds `public`, `static`, generic and attributed functions. Those it
+writes must be there: `public struct $S { $$$ }` finds only public structs, `final class $C { $$$ }`
+only final classes — each stated modifier or attribute among any others, in any order. This holds for
+`struct`, `class`, `enum`, `actor`, `protocol`, `extension`, `func`, `init`, `var`/`let`,
+`typealias` and `subscript` patterns, in `search` and in `lint` rules alike.
+
+The match is structural: `func $F() {}` matches only an empty body, `class $C {}` only an empty
+class — write `{ $$$ }` for any. Refused with a usage error (exit `2`, an error result over MCP)
+instead of answering "No matches.":
+
+- a metavariable inside a string literal (`"$X"`, `"$$$"`) — there it is text;
+- a pattern that is several statements (`foo(); bar()`) — the matcher compares one node with one;
+- a metavariable the matcher never reaches as a hole — in a comment, a second `$$$` in one list, or
+  any other position — detected by walking the pattern the way matching does, so a position
+  nobody anticipated fails loudly.
+
+For Objective-C, C and C++ a hole binds only where an expression stands (`[$X reloadData]`,
+`$X * 2`); a pattern clang compiles with a metavariable elsewhere — `@selector($M)`, a type, a
+declared name — or that is several statements is refused for each file, with the reason, as is a
+pattern that does not compile there.
+
+What a structural answer does not cover is listed after it, never folded into "No matches.": a
+file that could not be read or is not UTF-8, a directory the walk skips although it holds sources
+(`vendor/`, `build/`, `Pods/`, a checked-out submodule — narrow `--scope` to it to search it), a
+header (only a translation unit's own code is matched), and — under `⚠ read with
+reservations` — a file the parser or clang read through errors, or one with a Swift operator
+whose precedence is not known, whose matches may be incomplete. `--json` carries the first ones
+in `notScanned` (a skipped directory ends in `/`) and the last in `readWithReservations`.
 
 ### Which index store answers
 
-A project routinely has more than one index store: `swift build` writes one, an editor's own
-indexer writes another, a second checkout brings its own. They answer the same question
+A project routinely has more than one index store: `sextant index` writes one in a build tree of
+its own (`.build/sextant-index`), `swift build --enable-index-store` writes another in `.build`, an
+editor's own indexer a third, a second checkout brings its own. They answer the same question
 differently — measured on this repository, `refs SwiftSources` gives **83** usages in 22 files
 from the store built last and **34** in 12 files from a store seven days older, while merging
 both gives **91** — and nothing in the answer shows which was read.
 
-So the tool does not choose. While one store is usable there is nothing to decide and nothing is
-asked. As soon as a second one is usable, semantic commands refuse until a policy is set:
+One rule decides without being asked: **a store `sextant index` built answers ahead of the stores
+an ordinary build left in `.build`.** Nothing else writes `.build/sextant-index`, so that is the
+store whose contents are known — and the one whose freshness can be judged by content (below). The
+rule is printed by `sextant store` and named in the provenance line whenever it made the choice;
+an explicit policy overrides it.
+
+Beyond that the tool does not choose. While one store is usable there is nothing to decide and
+nothing is asked. As soon as a second one is usable and none of them is the store `sextant index`
+built, semantic commands refuse until a policy is set:
 
 ```
 sextant store                 # what is in reach, what each policy gives, what it costs
@@ -180,7 +261,7 @@ Every answer carries what the opened store covers, next to its freshness — the
 questions and a fresh store can still hold half the project:
 
 ```
-[index: derivedData · 1 store(s) · fresh · covers 10337/12351 files (84%)]
+[index: derivedData · 1 store(s) · fresh (compared by build time) · covers 10337/12351 files (84%)]
 ```
 
 Measured on this repository, the same query against two stores of one project: `covers 92%` →
@@ -199,6 +280,75 @@ The choice is written to `.sextant.json` (`storePolicy`). Override it for one co
 many candidates there were, which are being read, and why the others were not. See
 [ADR-0006](docs/adr/0006-store-policy-is-a-persons-decision.md).
 
+### How fresh the index is
+
+Every answer says whether the index is fresh, and on what basis:
+
+- **Against the snapshot `sextant index` took.** When it builds a store, `sextant index` records
+  what it built from — in git, the `HEAD` commit and the content of every source that differed from
+  it; outside git, every source — along with the store's unit files, the toolchain, the hashes of
+  `Package.swift` and `Package.resolved`, and the build's outcome. A query compares content: a file
+  touched without a change, or a branch left and returned to, is still fresh; an edit, a new
+  source or a deleted one is not, and the label names the files:
+
+  ```
+  [index: spm · 1 store(s) · ⚠ STALE — 2 file(s) changed since the index was built: Sources/A.swift, Sources/B.swift: run `sextant index` (compared against the snapshot taken by `sextant index`)]
+  ```
+
+  A changed manifest or toolchain is named as its own reason, and an index from a build that
+  failed, or that left tests out (`--no-tests`), says so. The snapshot lives in
+  `~/Library/Caches/sextant/index-snapshot/`, never in the project.
+- **By build time,** for every other store — Xcode's, an ordinary build's, one named with
+  `--index-store`, or one rewritten since its snapshot: a source modified after the store's units
+  were last written makes it stale. `doctor` and `sextant store` say why a snapshot was not used.
+
+The content comparison costs two `git` processes per query (about 16 ms on this repository, against
+about 8.4 ms for the build-time check).
+
+On the snapshot basis a stale index still answers as correctly as it can, and says where it cannot.
+Every symbol answer — `refs`, `defs`, `callers`, `callees`, `impls`, `supertypes`, `hierarchy`,
+`context`, `blast`, `construct`, `body`, and their MCP tools — maps each position in a changed file
+onto the current text by a line diff against the text the store was built from: a position on a
+line the edit left intact is given at its current line; one on a modified or deleted line, or in a
+deleted file, stays at the line as indexed and is marked `[unconfirmed]` — never dropped, never
+moved to a guess. Where the name is now written in a changed file and no index occurrence accounts
+for it, the place is listed apart as a candidate the index does not confirm, and never counted:
+
+```
+── work()  [instanceMethod]
+   def: Sources/snap/Kept.swift:3:17  public func work() {}
+   usages: 2
+     • Sources/snap/Use.swift:5:10  kept.work()
+     • Sources/snap/Use.swift:7:12  [unconfirmed: line changed since indexing, line number as indexed]
+
+── ⚠ stale index: 2 file(s) changed since it was built; positions are stated against the current text — run `sextant index` to refresh
+   symbol relationships and counts come from the previous build. Matching a line locates it in the current text without verifying which symbol it resolves to
+   1 position(s) moved to their current lines (the lines themselves are unchanged since indexing)
+   1 position(s) unconfirmed, marked [unconfirmed]: their line changed or their file is gone since indexing — not verifiable against the current text
+   not in the index — 'work' written in changed files (text match only: same name, possibly another symbol; not counted above): 3
+     ? Sources/snap/New.swift:1:23  func fresh() { Kept().work() }
+     ? Sources/snap/Use.swift:9:12  Kept().work(); Kept().work()
+     ? Sources/snap/Use.swift:9:27  Kept().work(); Kept().work()
+   declarations changed since indexing in Sources/snap/New.swift — uses elsewhere may now resolve to a different symbol (overloads, shadowing), which the index cannot show
+```
+
+Candidates are identifier tokens in Swift (a comment or a string literal does not match) and a
+lexical identifier match outside comments and literals in Objective-C, C and C++. The note about
+changed declarations appears when a changed Swift file gained, lost or re-signed a declaration, or a
+C-family header changed; an edit inside bodies does not raise it. `--json` gains `indexedLine` and
+`unconfirmed` on a position and a `staleness` object on each hit (on `context` and `blast` too);
+`staleness.symbolResolutionVerified` is `false` because the relationships and counts come from
+the indexed build. A matched line locates the occurrence in the current text. Rebuild the index
+to verify what it resolves to now.
+The text a file was indexed from comes from git's objects for a file that was clean when indexed;
+for one that was dirty (and for every source outside git) `sextant index` keeps a copy in
+`~/Library/Caches/sextant/index-snapshot-text/`. Stores judged by build time keep the plain label:
+without a snapshot there is no indexed text to map against.
+
+Measured on this repository (release build, median of 7): a fresh index costs what it did; with 1
+changed file a query costs up to ~90 ms more, with 10 changed files ~100 ms more — one `git
+cat-file --batch` for the indexed texts, and a parse of the changed files that mention the name.
+
 `.gitignore` is respected in full — under git directly, and outside it by handing the directory
 to git as a work tree whose git dir lives in the cache, so nothing is written into the project. To leave
 out files that *are* tracked on purpose — generated code, vendored sources, snapshot fixtures —
@@ -208,6 +358,11 @@ the config list rather than adding to it):
 ```json
 { "exclude": ["Generated/**", "Sources/*/Legacy", "*.pb.swift"] }
 ```
+
+A pattern with a `/` is anchored at the project root (`Sources/*/Legacy` takes that folder and
+everything in it). A bare name, as in gitignore, matches at any depth — a file's name or a
+directory's, which takes everything under it: `*.pb.swift`, `Generated`, `vendor`. A trailing `/`
+(`Generated/`) keeps it to directories. `*` stays inside one path component, `**` crosses them.
 
 ## Installation
 
@@ -229,7 +384,7 @@ tap rather than homebrew-core.
 **2. Prebuilt binary from a release** — macOS universal (arm64 + x86_64), no Homebrew:
 
 ```bash
-V=0.9.1
+V=0.10.0
 curl -fsSL -O "https://github.com/RSafargalin/sextant/releases/download/v$V/sextant-$V-macos-universal.tar.gz"
 shasum -a 256 "sextant-$V-macos-universal.tar.gz"   # compare with the sha256 in the release notes
 tar -xzf "sextant-$V-macos-universal.tar.gz"
@@ -265,6 +420,20 @@ through `xcrun --find swiftc`, and the index store is produced by `swift build` 
 `xcodebuild`. To check a setup, run `sextant doctor --project <path>` — a checklist with
 actionable hints about whatever is missing.
 
+### Several packages in one repository
+
+`sextant index` looks for packages in two places: a `Package.swift` at the project root, and one
+in each direct subdirectory of `Packages/` (`Packages/Core/Package.swift`, `Packages/App/…`).
+Nothing deeper is looked at. One package is built on its own; two or more are built in one pass
+through an umbrella package in the cache that depends on each package's **library products**:
+
+- a package that declares no `platforms:` takes part with SwiftPM's default macOS minimum;
+- the umbrella can depend only on products, so a target that no library product reaches —
+  directly or through a target it depends on — is not built. `index` names such targets; give
+  them a library product, or index that package on its own with `--project Packages/<name>`;
+- two packages with the same directory name are refused (SwiftPM identifies a package by it);
+- a manifest that cannot be read is named and left out.
+
 ## Daemon (faster CLI)
 
 Every CLI invocation pays to open the index store — on a grown store that is around 2.6s, and
@@ -275,9 +444,12 @@ sextant serve --project /path/to/project &   # in the background, one per projec
 ```
 
 Clients use it automatically; with no daemon running they fall back to the normal path, which
-is not an error. `SEXTANT_NO_DAEMON=1` disables the daemon entirely. Builds and setup
-(`index`, `init`, `doctor`) are never executed by the daemon — they run foreign code and write
-into the project.
+is not an error. `SEXTANT_NO_DAEMON=1` disables the daemon entirely. The daemon answers
+read-only queries about the code and nothing else: builds and setup (`index`, `init`, `doctor`)
+run foreign code and write into the project, and commands such as `store`, `hook` and
+`completion` run where they were invoked. A command answers the same with a daemon as without
+one — relative paths, `SEXTANT_STORE_POLICY`, `SEXTANT_DERIVED_DATA` and whether the output is a
+terminal are the caller's.
 
 Measured on sextant itself (53 MB store, identical state): `refs` **2.6s → 0.27s**, roughly
 10×. On a small freshly built store the difference is smaller, because reusing the database

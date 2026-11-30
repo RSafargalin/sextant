@@ -5,6 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+# Least privilege: the job only reads the repository.
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # Script paths include the self-hosted runner's installation directory.
+    shell: bash --noprofile --norc -eo pipefail "{0}"
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -13,7 +22,16 @@ jobs:
   build-test:
     # macOS: the tool needs an Xcode toolchain and libIndexStore — the semantic layer cannot be tested on Linux.
     # macos-26: Package.swift requires tools-version 6.2, and Xcode 26 may be absent on macos-15.
-    runs-on: macos-26
+    # Run the 0.10.0 release PR and its merge commit on the dedicated Mac.
+    runs-on: >-
+      ${{ (
+        (github.event_name == 'pull_request' && github.base_ref == 'main'
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && (github.head_ref == 'claude/project-review-be2ae3'
+            || github.head_ref == 'chore/sextant-formula-0.10.0'))
+        || (github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && contains(github.event.head_commit.message, '[sextant-local-release-010]'))
+      ) && 'sextant-release-010' || 'macos-26' }}
     timeout-minutes: 30
 
     steps:
@@ -27,7 +45,8 @@ jobs:
           set -euo pipefail
           latest=$(/bin/ls -d /Applications/Xcode*.app | sort -V | tail -1)
           echo "Xcode: $latest"
-          sudo xcode-select -s "$latest"
+          export DEVELOPER_DIR="$latest/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           swift --version
           swift_version=$(swift --version 2>&1 | sed -n 's/.*Swift version \([0-9]*\.[0-9]*\).*/\1/p')
           swift_version=${swift_version%%$'\n'*}
@@ -38,6 +57,7 @@ jobs:
           fi
 
       - name: Build cache
+        if: runner.environment == 'github-hosted'
         uses: actions/cache@v4
         with:
           path: .build
@@ -51,9 +71,8 @@ jobs:
       # skip themselves when it is not. Without this step the whole clang layer skipped on CI and
       # the run was green about code nobody had exercised.
       - name: Prepare the fixture (index store + compile flags)
-        run: |
-          swift build --package-path Tests/Fixtures/IndexFixture --enable-index-store
-          $(swift build --show-bin-path)/sextant index --project Tests/Fixtures/IndexFixture
+        # In the home the tests start from (see Makefile and Tests/TestHome), not the runner's own.
+        run: CFFIXED_USER_HOME="$PWD/.build/fixture-home" "$(swift build --show-bin-path)/sextant" index --project Tests/Fixtures/IndexFixture
 
       # The semantic integration test and the MCP protocol e2e test need a built binary and a
       # toolchain; the runner has both, so green here means the layer was genuinely exercised.
@@ -61,12 +80,13 @@ jobs:
         run: swift test
 
       - name: Hygiene self-check (dogfood)
-        run: $(swift build --show-bin-path)/sextant lint --project . --rules sextant-rules.json
+        run: CFFIXED_USER_HOME="$PWD/.build/fixture-home" "$(swift build --show-bin-path)/sextant" lint --project . --rules sextant-rules.json
 
+      # The store `sextant index` built for the fixture above is the one checked; a second build
+      # into the fixture's `.build` would add a second store and leave the choice to a policy.
       - name: Golden — semantic regressions on the fixture
         run: |
-          swift build --package-path Tests/Fixtures/IndexFixture --enable-index-store
-          $(swift build --show-bin-path)/sextant golden \
+          CFFIXED_USER_HOME="$PWD/.build/fixture-home" "$(swift build --show-bin-path)/sextant" golden \
             --project Tests/Fixtures/IndexFixture \
             --spec Tests/Fixtures/IndexFixture/golden.json
 
@@ -74,6 +94,6 @@ jobs:
       - name: Bench (not gating)
         continue-on-error: true
         run: |
-          $(swift build --show-bin-path)/sextant index --project . >/dev/null 2>&1 || true
-          $(swift build --show-bin-path)/sextant bench --project . \
+          "$(swift build --show-bin-path)/sextant" index --project . >/dev/null 2>&1 || true
+          "$(swift build --show-bin-path)/sextant" bench --project . \
             --symbols RepoMap,IndexStore,RuleEngine --iterations 10

@@ -12,12 +12,17 @@ public struct ClangNode: Sendable {
     /// The file the node is in — the main file, or a header the caller asked to keep.
     public let file: String
     public let line: Int
+    /// libclang's column, 1-based and counted in bytes; a reported column is restated from it
+    /// through `SourceColumn`.
     public let column: Int
     /// Byte range of the node in the file, for showing what matched.
     public let startOffset: Int
     public let endOffset: Int
     /// C++ access of a member: 1 public, 2 protected, 3 private; 0 where it does not apply.
     public let access: Int32
+    /// Which operator a unary, binary or compound-assignment operator is (libclang's operator
+    /// kind); 0 for every other node, or when the toolchain cannot say.
+    public let operatorKind: Int32
     public let children: [ClangNode]
 
     public var isPublic: Bool { access == 0 || access == 1 }
@@ -44,6 +49,8 @@ public struct ClangTranslationUnit {
     public struct Diagnostic: Sendable {
         public let text: String
         public let offset: Int
+        /// The file the error was raised in: the main file, or a header it includes.
+        public let file: String
     }
 
     /// The file's own top-level declarations. Cursors from included headers are left out: they
@@ -80,6 +87,9 @@ public struct ClangTranslationUnit {
         let index = library.createIndex(1, 0)   // no declarations from PCH, no diagnostics on stderr
         defer { library.disposeIndex(index) }
 
+        // Every error is reported, never the first twenty: past clang's default limit the rest of
+        // the file goes without diagnostics, and appended text that failed would read as clean.
+        let arguments = arguments + ["-ferror-limit=0"]
         var argumentStrings: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) }
         defer { argumentStrings.forEach { free($0) } }
 
@@ -111,17 +121,28 @@ public struct ClangTranslationUnit {
             let diagnostic = library.diagnostic(unit, position)
             if library.diagnosticSeverity(diagnostic) >= 3 {   // error and fatal
                 var line: UInt32 = 0, column: UInt32 = 0, offset: UInt32 = 0
-                library.spellingLocation(library.diagnosticLocation(diagnostic), nil, &line, &column, &offset)
-                errors.append(Diagnostic(text: library.text(library.formatDiagnostic(diagnostic, 0)), offset: Int(offset)))
+                var errorFile: SXFile?
+                library.spellingLocation(library.diagnosticLocation(diagnostic), &errorFile, &line, &column, &offset)
+                let errorPath = errorFile.map { library.text(library.fileName($0)) } ?? ""
+                errors.append(Diagnostic(text: library.text(library.formatDiagnostic(diagnostic, 0)), offset: Int(offset),
+                                         file: errorPath))
             }
             library.disposeDiagnostic(diagnostic)
         }
 
         let names = FileNames(library: library)
         let root = node(of: library.translationUnitCursor(unit), library: library,
-                        keepingHeaders: keepingHeaders, names: names, insideKeptFile: false)
+                        keepingHeaders: Set(keepingHeaders.map(fileKey)), names: names, insideKeptFile: false)
         return ClangTranslationUnit(root: root, errors: errors,
                                     skippedRanges: skipped(in: unit, file: file, library: library))
+    }
+
+    /// The spelling under which a path given by a caller and a path clang reports are compared:
+    /// the real path of the deepest part that exists, with the rest appended. `/private/tmp/x` (as
+    /// clang spells a file) and `/tmp/x` (as a resolved URL spells it — Foundation drops `/private`,
+    /// but only for a file that exists) are then one file, whether or not the file still exists.
+    public static func fileKey(_ path: String) -> String {
+        CanonicalPath.real(path)
     }
 
     /// Byte ranges of the main file that the preprocessor skipped.
@@ -157,6 +178,17 @@ public struct ClangTranslationUnit {
             names[key] = name
             return name
         }
+
+        /// `fileKey` of the file's name, cached the same way.
+        func key(of file: SXFile?) -> String {
+            guard let file else { return "" }
+            let handle = UInt(bitPattern: Int(bitPattern: file))
+            if let cached = keys[handle] { return cached }
+            let key = ClangTranslationUnit.fileKey(name(of: file))
+            keys[handle] = key
+            return key
+        }
+        private var keys: [UInt: String] = [:]
     }
 
     private static func node(of cursor: SXCursor, library: ClangLibrary, keepingHeaders: Set<String>,
@@ -180,7 +212,7 @@ public struct ClangTranslationUnit {
             guard !keepingHeaders.isEmpty else { return false }
             var childFile: SXFile?
             library.spellingLocation(library.cursorLocation(child), &childFile, nil, nil, nil)
-            return keepingHeaders.contains(names.name(of: childFile))
+            return keepingHeaders.contains(names.key(of: childFile))
         }
 
         return ClangNode(
@@ -193,10 +225,21 @@ public struct ClangTranslationUnit {
             startOffset: Int(startOffset),
             endOffset: Int(endOffset),
             access: library.accessSpecifier(cursor),
+            operatorKind: operatorKind(of: cursor, library: library),
             children: childCursors.map {
                 node(of: $0, library: library, keepingHeaders: keepingHeaders, names: names, insideKeptFile: true)
             }
         )
+    }
+
+    /// libclang's operator kind for an operator cursor, 0 otherwise. Cursor kinds: 112
+    /// UnaryOperator, 114 BinaryOperator, 115 CompoundAssignOperator.
+    private static func operatorKind(of cursor: SXCursor, library: ClangLibrary) -> Int32 {
+        switch cursor.kind {
+        case 112: return library.unaryOperatorKind.map { Int32($0(cursor)) } ?? 0
+        case 114, 115: return library.binaryOperatorKind.map { Int32($0(cursor)) } ?? 0
+        default: return 0
+        }
     }
 
     /// Immediate children of a cursor. The visitor is a C function pointer, so it captures

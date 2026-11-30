@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import SextantCore
 
 /// The file limit and the surface budget. Both exist because four commands are minutes of work on
 /// a large project — measured on a 12 351-file one: `search` 335s, `api` 139s and 3.75 MB, `lint`
@@ -12,12 +13,7 @@ struct ScaleDegradationTests {
     private static var binary: URL? {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let build = root.appendingPathComponent(".build")
-        for triple in (try? FileManager.default.contentsOfDirectory(atPath: build.path)) ?? [] {
-            let candidate = build.appendingPathComponent("\(triple)/debug/sextant")
-            if FileManager.default.isExecutableFile(atPath: candidate.path) { return candidate }
-        }
-        return nil
+        return BuildProducts.sextantBinary(under: root)
     }
 
     private struct Output { let stdout: String, stderr: String, code: Int32; var all: String { stdout + stderr } }
@@ -62,13 +58,13 @@ struct ScaleDegradationTests {
         let package = try makePackage(name: "sea")
         defer { try? FileManager.default.removeItem(at: package) }
 
-        // The walk counts every Swift file, `Package.swift` included, and it sorts first — so a
-        // limit of four reads the manifest and three sources. The note is about the walk, which is
-        // what the limit bounds; the answer below it is whatever those files held.
+        // The walk counts the sources, not `Package.swift`, which no area command reads — so a
+        // limit of four reads four sources. The note is about the walk, which is what the limit
+        // bounds; the answer below it is whatever those files held.
         let bounded = try sextant(["search", "print($$$)", "--project", package.path, "--max-files", "4"])
         #expect(bounded.code == 0, "a bounded walk is an answer, not a failure")
-        #expect(bounded.stdout.contains("total: 3"))
-        #expect(bounded.all.contains("covered 4 of 13"))
+        #expect(bounded.stdout.contains("total: 4"))
+        #expect(bounded.all.contains("covered 4 of 12"))
         #expect(bounded.all.contains("--max-files"))
 
         // And the same command with room for everything says nothing about limits.
@@ -90,7 +86,7 @@ struct ScaleDegradationTests {
             output.split(separator: "\n").filter { $0.contains(".swift:") }.map(String.init).sorted()
         }
         #expect(files(first.stdout) == files(second.stdout))
-        #expect(files(first.stdout).count == 4)   // five walked, the manifest holds no matches
+        #expect(files(first.stdout).count == 5)   // five sources walked; the manifest takes no slot
     }
 
     @Test("map and lint answer under the limit too")
@@ -100,11 +96,58 @@ struct ScaleDegradationTests {
 
         let map = try sextant(["map", "--project", package.path, "--max-files", "3"])
         #expect(map.code == 0)
-        #expect(map.stdout.contains("files: 2"))   // the manifest is walked and then left out of the map
-        #expect(map.all.contains("covered 3 of 13"))
+        #expect(map.stdout.contains("files: 3"))   // three sources; the manifest takes no slot
+        #expect(map.all.contains("covered 3 of 12"))
 
         let lint = try sextant(["lint", "--project", package.path, "--max-files", "3"])
-        #expect(lint.all.contains("covered 3 of 13"))
+        #expect(lint.all.contains("covered 3 of 12"))
+    }
+
+    @Test("search --json and lint --json name the cut on stderr, as map --json does")
+    func jsonModesNameTheCut() throws {
+        let package = try makePackage(name: "js")
+        defer { try? FileManager.default.removeItem(at: package) }
+
+        for arguments in [["search", "print($$$)"], ["lint"], ["map"]] {
+            let run = try sextant(arguments + ["--json", "--project", package.path, "--max-files", "3"])
+            #expect(run.stderr.contains("covered 3 of 12"), "\(arguments): \(run.stderr)")
+            #expect((try? JSONSerialization.jsonObject(with: Data(run.stdout.utf8))) != nil, "\(arguments): \(run.stdout)")
+        }
+    }
+
+    /// The bound counted only Swift files while clang read every C-family one: `--max-files 1`
+    /// said "covered 1 of 3" and then matched in `.c` and `.cpp` files. It is one bound over every
+    /// file read, in one sorted list, and the note counts the same files.
+    @Test("--max-files bounds Swift and C-family files together, and the note counts both")
+    func boundCountsEveryLanguage() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sextant-scale-mixed-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = ["Package.swift": "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"m\")\n",
+                     "Sources/a/a.c": "int a(int x) { return x * 2; }\n",
+                     "Sources/a/include/a.h": "int a(int x);\n",
+                     "Sources/b/b.swift": "func b(x: Int) -> Int { x * 2 }\n"]
+        for (path, text) in files {
+            let url = root.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        }
+        // The manifest takes no slot: the walk is a.c, a.h, b.swift.
+        let walked = SwiftSources.files(under: root, includeTests: false, extensions: SwiftSources.boundedExtensions, limit: 2)
+        #expect(walked.map(\.lastPathComponent) == ["a.c", "a.h"])
+        #expect(SwiftSources.files(under: root, includeTests: false, limit: 2).isEmpty)
+        #expect(SwiftSources.boundedCount(under: root, includeTests: false) == 3)
+
+        // One of them is read; the header and the Swift source are not — and neither is named as
+        // read or unread past the bound.
+        let search = try sextant(["search", "$X * 2", "--project", root.path, "--max-files", "1"])
+        #expect(search.all.contains("covered 1 of 3"), "\(search.all)")
+        #expect(!search.all.contains("a.h"), "\(search.all)")
+        #expect(!search.stdout.contains("b.swift"), "\(search.all)")
+        #expect(search.all.contains("a.c"), "\(search.all)")
+        for command in [["map"], ["lint"], ["api"]] {
+            let run = try sextant(command + ["--project", root.path, "--max-files", "1"])
+            #expect(run.all.contains("covered 1 of 3"), "\(command): \(run.all)")
+        }
     }
 
     /// `api` is a contract, so it is not cut unless asked. When it is, the header says by how much.

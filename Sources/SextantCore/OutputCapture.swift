@@ -54,17 +54,45 @@ public enum OutputCapture {
         return boxes.map(\.text)
     }
 
+    /// Runs `body` with everything it writes to standard output sent to standard error instead,
+    /// in the order it was written.
+    ///
+    /// Swapping descriptors is process-global, as in `capture`.
+    public static func sendingOutputToStandardError(_ body: () -> Int32) -> Int32 {
+        fflush(stdout)
+        let savedOut = dup(STDOUT_FILENO)
+        dup2(STDERR_FILENO, STDOUT_FILENO)
+        let code = body()
+        fflush(stdout)
+        dup2(savedOut, STDOUT_FILENO)
+        Darwin.close(savedOut)
+        return code
+    }
+
     /// Runs `body` with stdout and stderr captured, returning its code and its output.
+    ///
+    /// With `mergingStreams`, both go into one pipe, in the order `body` wrote them, and come back
+    /// together as `output` (`errorOutput` is empty): what a caller whose two streams are one file
+    /// would have seen. Standard output is then line-buffered when `lineBufferedOutput` (the caller
+    /// writes to a terminal) and fully buffered otherwise, in a buffer of `outputBufferSize` bytes,
+    /// as it would be in the caller's process — the buffer size decides where standard error can
+    /// fall between two pieces of standard output.
     ///
     /// Swapping descriptors is process-global: the caller must guarantee there are no concurrent
     /// invocations (the daemon serves requests sequentially).
-    public static func capture(_ body: () -> Int32) -> Captured {
+    public static func capture(mergingStreams: Bool = false, lineBufferedOutput: Bool = false,
+                               outputBufferSize: Int? = nil, _ body: () -> Int32) -> Captured {
         let outPipe = Pipe(), errorPipe = Pipe()
+        let pipes = mergingStreams ? [outPipe] : [outPipe, errorPipe]
         var code: Int32 = 0
-        let texts = collect(from: [outPipe, errorPipe]) {
+        let texts = collect(from: pipes) {
+            fflush(stdout)
             let savedOut = dup(STDOUT_FILENO), savedError = dup(STDERR_FILENO)
             dup2(outPipe.fileHandleForWriting.fileDescriptor, STDOUT_FILENO)
-            dup2(errorPipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO)
+            dup2(pipes.last!.fileHandleForWriting.fileDescriptor, STDERR_FILENO)
+            if mergingStreams {
+                setvbuf(stdout, nil, lineBufferedOutput ? _IOLBF : _IOFBF, max(1, outputBufferSize ?? Int(BUFSIZ)))
+            }
             code = body()
             fflush(stdout)
             fflush(stderr)
@@ -72,7 +100,8 @@ public enum OutputCapture {
             dup2(savedError, STDERR_FILENO)
             Darwin.close(savedOut)
             Darwin.close(savedError)
+            if mergingStreams { setvbuf(stdout, nil, isatty(STDOUT_FILENO) != 0 ? _IOLBF : _IOFBF, Int(BUFSIZ)) }
         }
-        return Captured(value: code, output: texts[0], errorOutput: texts[1])
+        return Captured(value: code, output: texts[0], errorOutput: mergingStreams ? "" : texts[1])
     }
 }

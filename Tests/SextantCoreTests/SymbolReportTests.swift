@@ -44,7 +44,7 @@ struct SymbolReportTests {
     /// A bare name is not a symbol. `request` on Alamofire resolves to 337 of them, and every one
     /// of them used to be printed — an answer whose size is the reason the tool exists.
     @Test("Many symbols sharing a name: the most used are printed, the rest are counted")
-    func manySymbolsAreCappedAndCounted() {
+    func manySymbolsAreCappedAndCounted() throws {
         let hits = (1...25).map { index in
             SymbolHit(name: "request(_:)", usr: "s:request\(index)", kind: "instanceMethod",
                       definition: location("/repo/Sources/File\(index).swift", index, 1, isDefinition: true),
@@ -54,12 +54,55 @@ struct SymbolReportTests {
                            symbol: "request").lines
 
         #expect(lines.filter { $0.hasPrefix("── request(_:)") }.count == 10)
-        let tail = try? #require(lines.first { $0.contains("more symbol") })
-        #expect(tail?.contains("15 more symbol(s) named 'request'") == true)
+        let tail = try #require(lines.first { $0.contains("more symbol") })
+        #expect(tail.contains("15 more symbol(s) named 'request'"))
         // The symbols left out carry usages, and the count of those is the part a reader needs:
         // "10 shown" without it reads as if the rest were empty.
-        #expect(tail?.contains("120 usage(s) between them") == true)
-        #expect(tail?.contains("--json") == true)
+        #expect(tail.contains("120 usage(s) between them"))
+        #expect(tail.contains("--json"))
+    }
+
+    /// The index merges hits in USR order, and only the CLI used to re-sort them. MCP passed
+    /// them straight through, so "the 10 most used" were the first ten USRs.
+    @Test("The cut keeps the most used symbols whatever order the hits arrive in")
+    func cutKeepsTheMostUsedInAnyOrder() {
+        // USR order is the reverse of usage order: s:a01 has 1 usage, s:a12 has 12.
+        let hits = (1...12).map { index in
+            SymbolHit(name: "request(_:)", usr: String(format: "s:a%02d", index), kind: "instanceMethod",
+                      definition: location("/repo/Sources/File\(index).swift", index, 1, isDefinition: true),
+                      references: Array(repeating: location("/repo/Sources/Use.swift", index), count: index))
+        }
+        let lines = render(hits, query: .references, style: .mcp, symbol: "request").lines
+
+        // Shown: the ten with 12…3 usages. Left out: the two with 2 and 1.
+        #expect(lines.contains { $0.contains("File12.swift") })
+        #expect(lines.contains { $0.contains("File3.swift") })
+        #expect(!lines.contains { $0.contains("File1.swift") })
+        #expect(!lines.contains { $0.contains("File2.swift") })
+        #expect(lines.contains { $0.contains("2 more symbol(s)") && $0.contains("3 usage(s) between them") })
+    }
+
+    /// `references` stops at the internal cap; the figure for the symbols left out is a total,
+    /// so it is summed from the index's own count, not from the capped lists.
+    @Test("Usages of the symbols left out are counted past the internal cap")
+    func hiddenUsagesAreTrueTotals() {
+        let hits = (1...11).map { index in
+            SymbolHit(name: "request(_:)", usr: String(format: "s:b%02d", index), kind: "instanceMethod",
+                      definition: location("/repo/Sources/File\(index).swift", index, 1, isDefinition: true),
+                      references: [location("/repo/Sources/Use.swift", index)],
+                      totalReferences: index == 11 ? 1 : 5000)
+        }
+        let lines = render(hits, query: .references, style: .mcp, symbol: "request").lines
+        #expect(lines.contains { $0.contains("1 more symbol(s)") && $0.contains("1 usage(s) between them") })
+
+        let capped = (1...11).map { index in
+            SymbolHit(name: "request(_:)", usr: String(format: "s:c%02d", index), kind: "instanceMethod",
+                      definition: location("/repo/Sources/File\(index).swift", index, 1, isDefinition: true),
+                      references: [location("/repo/Sources/Use.swift", index)],
+                      totalReferences: index == 11 ? 4000 : 5000)
+        }
+        let tail = render(capped, query: .references, style: .mcp, symbol: "request").lines
+        #expect(tail.contains { $0.contains("1 more symbol(s)") && $0.contains("4000 usage(s) between them") })
     }
 
     @Test("One symbol per name: nothing is capped and nothing is said about a cap")
@@ -123,5 +166,72 @@ struct SymbolReportTests {
         #expect(lines[0].contains("NOT calls or references"))
         #expect(lines[0].contains("1+"))          // truncation is marked, not passed off as complete
         #expect(lines[1].contains("A.swift:4"))
+    }
+
+    /// An index that relates a symbol to many callees, for the count `context` states.
+    private struct ManyCallees: SemanticIndex {
+        let callees: Int
+        /// How many times each callee is called.
+        var sitesEach = 1
+        func lookup(name: String, query: SymbolQuery, limit: Int) -> [SymbolHit] {
+            [SymbolHit(name: name, usr: "s:\(name)", kind: "function",
+                       definition: SextantCore.SourceLocation(path: "/repo/A.swift", line: 1, column: 6, isDefinition: true),
+                       references: [])]
+        }
+        func related(toName name: String, query: RelationQuery, limit: Int) -> [RelatedSymbol] {
+            guard query == .callees else { return [] }
+            return Array((0..<(callees * sitesEach)).map { site in
+                let index = site / sitesEach
+                return RelatedSymbol(name: "f\(index)()", usr: "s:f\(index)", kind: "function",
+                                     location: SextantCore.SourceLocation(path: "/repo/B.swift", line: site + 1, column: 5, isDefinition: false))
+            }.prefix(limit))
+        }
+    }
+
+    /// Regression: `context` counted call sites as callees, and disagreed with `callees`.
+    @Test("context counts callees by symbol, as callees does, and names the call sites apart")
+    func contextCountsCalleesBySymbol() throws {
+        let context = try #require(ManyCallees(callees: 4, sitesEach: 3).context(forName: "run", sampleLimit: 10))
+        #expect(context.calleeCount == 4)
+        let lines = SymbolReport.context(context, sampleLimit: 10, style: .cli(compact: true, referenceLimit: 10),
+                                         path: { $0 }, snippet: { _ in nil })
+        #expect(lines.contains { $0.hasSuffix("calls: 4 (12 call sites)") }, "\(lines)")
+        #expect(lines.contains { $0.contains("first 10 of 12 call sites shown") }, "\(lines)")
+    }
+
+    @Test("context counts every callee, and says how many of them it shows")
+    func contextCountsEveryCallee() throws {
+        let context = try #require(ManyCallees(callees: 30).context(forName: "run", sampleLimit: 10))
+        #expect(context.callees.count == 10)
+        #expect(context.calleeCount == 30)
+        let lines = SymbolReport.context(context, sampleLimit: 10, style: .cli(compact: true, referenceLimit: 10),
+                                         path: { $0 }, snippet: { _ in nil })
+        #expect(lines.contains { $0.hasSuffix("calls: 30") }, "\(lines)")
+        #expect(lines.contains { $0.contains("first 10 of 30 callees shown") }, "\(lines)")
+        #expect(lines.filter { $0.contains("→ f") }.count == 10)
+
+        let few = try #require(ManyCallees(callees: 3).context(forName: "run", sampleLimit: 10))
+        let fewLines = SymbolReport.context(few, sampleLimit: 10, style: .mcp, path: { $0 }, snippet: { _ in nil })
+        #expect(fewLines.contains { $0.hasSuffix("calls: 3") })
+        #expect(!fewLines.contains { $0.contains("shown)") })
+    }
+
+    @Test("The total of callees is not part of context's JSON, whose shape is fixed")
+    func calleeTotalIsNotEncoded() throws {
+        let context = try #require(ManyCallees(callees: 30).context(forName: "run", sampleLimit: 10))
+        let object = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(context)) as? [String: Any])
+        #expect(Set(object.keys) == ["name", "kinds", "definitions", "referenceCount", "references", "callerCount",
+                                     "callers", "callees", "implementations", "supertypes"])
+    }
+
+    @Test("A stale position listed twice — a definition that is also the answer's reference — is counted once")
+    func stalePositionsAreCountedOnce() {
+        let note = Staleness(changedFiles: ["G.swift"], declarationsChanged: [], candidates: [], candidateCount: 0,
+                             candidateMatching: Staleness.matching)
+        let definition = SourceLocation(path: "/p/G.swift", line: 20, column: 13, isDefinition: true,
+                                        indexedLine: 20, unconfirmed: IndexDrift.Reason.lineChanged)
+        let lines = SymbolReport.staleness(note, locations: [definition, definition], symbol: "describe",
+                                           style: .cli(compact: true, referenceLimit: 10), path: { $0 })
+        #expect(lines.contains { $0.contains("1 position(s) unconfirmed") }, "\(lines)")
     }
 }

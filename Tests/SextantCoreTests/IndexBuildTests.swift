@@ -23,8 +23,21 @@ struct IndexBuildTests {
     /// package holds. The usages are in the code either way — only the index forgets them.
     @Test("The index build takes the test targets in by default")
     func swiftBuildIncludesTests() {
-        #expect(IndexBuild.swiftBuildArguments() == ["build", "--enable-index-store", "--build-tests"])
-        #expect(IndexBuild.swiftBuildArguments(buildTests: false) == ["build", "--enable-index-store"])
+        #expect(IndexBuild.swiftBuildArguments(scratchPath: "/pkg/.build/sextant-index")
+                == ["build", "--scratch-path", "/pkg/.build/sextant-index", "--enable-index-store", "--build-tests", "-v"])
+        #expect(IndexBuild.swiftBuildArguments(scratchPath: "/pkg/.build/sextant-index", buildTests: false)
+                == ["build", "--scratch-path", "/pkg/.build/sextant-index", "--enable-index-store", "-v"])
+    }
+
+    /// Under SwiftPM's Swift Build system a tree built without an index store counts as up to date
+    /// when asked for one, compiles nothing and writes nothing. The tree the index is built in is
+    /// therefore one nobody else builds, inside `.build` so it is ignored wherever `.build` is.
+    @Test("A package is indexed in a build tree of its own, inside .build")
+    func packageIsIndexedInItsOwnBuildTree() {
+        let scratch = IndexStoreLocator.indexBuildDirectory(ofPackage: URL(fileURLWithPath: "/pkg", isDirectory: true))
+        #expect(scratch.path == "/pkg/.build/sextant-index")
+        #expect(IndexBuild.umbrellaBuildDirectory(forRoot: "/Users/x/App").path
+                == IndexBuild.umbrellaDirectory(forRoot: "/Users/x/App").appendingPathComponent(".build").path)
     }
 
     /// The Xcode path cannot be fixed the way the SwiftPM one was: `xcodebuild build-for-testing`
@@ -34,17 +47,28 @@ struct IndexBuildTests {
     /// and 504 references where the scheme's default gives 43 files and 25.
     @Test("A build that indexed no tests says so, and the remedy differs per build system")
     func missingTestsAreNamedWithTheRemedy() throws {
-        let xcode = try #require(IndexBuild.missingTestsNote(uncoveredTests: 44, isXcode: true))
+        let xcode = try #require(IndexBuild.missingTestsNote(uncoveredTests: 44, build: .xcode))
         #expect(xcode.contains("44 test file(s)"))
         #expect(xcode.contains("Build action"))
         #expect(xcode.contains("build-for-testing writes no index store") || xcode.contains("writes no index store"))
 
-        let package = try #require(IndexBuild.missingTestsNote(uncoveredTests: 3, isXcode: false))
+        let package = try #require(IndexBuild.missingTestsNote(uncoveredTests: 3, build: .package(testsBuilt: false)))
         #expect(package.contains("--no-tests"))
         #expect(!package.contains("scheme"))
 
+        // A flag that was never passed is no remedy: the tests were built, and the files are ones
+        // no test target compiles.
+        let built = try #require(IndexBuild.missingTestsNote(uncoveredTests: 3, build: .package(testsBuilt: true)))
+        #expect(!built.contains("--no-tests"))
+
+        // An umbrella cannot build a package's test targets at all; the remedy is the package alone.
+        let umbrella = try #require(IndexBuild.missingTestsNote(uncoveredTests: 1, build: .umbrella))
+        #expect(!umbrella.contains("--no-tests"))
+        #expect(umbrella.contains("multi-package index"))
+        #expect(umbrella.contains("index that package on its own"))
+
         // Nothing missing, nothing said.
-        #expect(IndexBuild.missingTestsNote(uncoveredTests: 0, isXcode: true) == nil)
+        #expect(IndexBuild.missingTestsNote(uncoveredTests: 0, build: .xcode) == nil)
     }
 
     @Test("Test files the store was not built from are named in the coverage line")
@@ -66,13 +90,6 @@ struct IndexBuildTests {
         #expect(duplicates.outcome == .duplicateIdentities(["Core"]))
         #expect(duplicates.skipped == ["Broken"], "a dropped package must be reported even on a refusal")
 
-        let platform = IndexBuild.umbrellaPlan(
-            packages: [package("IOSOnly", macOS: nil, path: "/p/IOSOnly")],
-            expected: ["/p/IOSOnly", "/p/Broken"]
-        )
-        #expect(platform.outcome == .unsupportedPlatform(["IOSOnly"]))
-        #expect(platform.skipped == ["Broken"])
-
         let empty = IndexBuild.umbrellaPlan(packages: [], expected: ["/p/Broken"])
         #expect(empty.outcome == .noManifests)
         #expect(empty.skipped == ["Broken"])
@@ -88,13 +105,43 @@ struct IndexBuildTests {
         #expect(plan.outcome == .duplicateIdentities(["Core"]))
     }
 
-    @Test("A package without macOS support is refused — a host build is impossible")
-    func unsupportedPlatform() {
+    @Test("A package that declares no macOS minimum takes part with SwiftPM's default, not refused")
+    func packageWithoutPlatformsTakesPart() {
         let plan = IndexBuild.umbrellaPlan(packages: [
-            package("Core", macOS: "13.0"),
-            package("IOSOnly", macOS: nil)
+            package("Core", macOS: "14.0", products: ["CoreLib"]),
+            package("Plain", macOS: nil, products: ["PlainLib"])
         ])
-        #expect(plan.outcome == .unsupportedPlatform(["IOSOnly"]))
+        guard case .ready(let manifest, let macOSVersion, _) = plan.outcome else {
+            Issue.record("expected .ready, got \(plan.outcome)"); return
+        }
+        #expect(macOSVersion == "14.0")
+        #expect(manifest.contains("PlainLib"))
+        let alone = IndexBuild.umbrellaPlan(packages: [package("Plain", macOS: nil), package("Other", macOS: nil)])
+        guard case .ready(_, let version, _) = alone.outcome else { Issue.record("expected .ready"); return }
+        #expect(version == "13.0")
+    }
+
+    @Test("Targets no library product reaches are named: the umbrella never builds them")
+    func unreachableTargetsAreNamed() {
+        func manifest(products: [[String: Any]], targets: [[String: Any]]) -> [String: Any] {
+            ["products": products, "targets": targets, "platforms": [[String: Any]]()]
+        }
+        let library: [String: Any] = ["name": "Mid", "type": ["library": ["automatic"]], "targets": ["Mid"]]
+        let midTarget: [String: Any] = ["name": "Mid", "type": "regular",
+                                        "dependencies": [["byName": ["MidCore", NSNull()]]]]
+        let coreTarget: [String: Any] = ["name": "MidCore", "type": "regular", "dependencies": [[String: Any]]()]
+        let tests: [String: Any] = ["name": "MidTests", "type": "test", "dependencies": [[String: Any]]()]
+        let tool: [String: Any] = ["name": "midtool", "type": "executable", "dependencies": [[String: Any]]()]
+        let covered = manifest(products: [library], targets: [midTarget, coreTarget, tests])
+        #expect(IndexBuild.unreachableTargets(in: covered).isEmpty, "a dependency of a product target is built")
+        let none = manifest(products: [], targets: [midTarget, coreTarget, tests, tool])
+        #expect(IndexBuild.unreachableTargets(in: none) == ["Mid", "MidCore", "midtool"])
+
+        let mid = IndexBuild.package(fromManifest: none, at: URL(fileURLWithPath: "/repo/Packages/Mid"))
+        #expect(mid.macOSVersion == nil)
+        let plan = IndexBuild.umbrellaPlan(packages: [package("App", macOS: "13.0"), mid])
+        #expect(plan.unreachable == ["Mid (Mid, MidCore, midtool)"])
+        guard case .ready = plan.outcome else { Issue.record("expected .ready, got \(plan.outcome)"); return }
     }
 
     @Test("The umbrella platform is the maximum requirement; the manifest lists every product")
@@ -149,6 +196,85 @@ struct IndexBuildTests {
         let directory = IndexBuild.umbrellaDirectory(forRoot: "/Users/x/Projects/App").path
         #expect(directory.contains("Library/Caches/sextant/umbrella"))
         #expect(!directory.hasPrefix("/Users/x/Projects/App"))
+    }
+}
+
+/// `sextant index` run for real on a package someone already built the ordinary way. Under
+/// SwiftPM's Swift Build system that build left the package up to date, and an index build in the
+/// same tree compiled nothing and wrote no store; built in a tree of its own, it covers every file.
+@Suite("Index build on a package built before", .serialized)
+struct IndexBuildRunTests {
+    private static var binary: URL? {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        return BuildProducts.sextantBinary(under: root)
+    }
+
+    private static let files = [
+        "Package.swift": """
+            // swift-tools-version: 5.9
+            import PackageDescription
+            let package = Package(name: "prebuilt", platforms: [.macOS(.v13)], targets: [
+                .target(name: "CLib"),
+                .target(name: "Lib", dependencies: ["CLib"]),
+                .testTarget(name: "LibTests", dependencies: ["Lib"]),
+            ])
+            """,
+        "Sources/CLib/include/clib.h": "int clib(void);\n",
+        "Sources/CLib/clib.c": "#include \"clib.h\"\nint clib(void) { return 1; }\n",
+        "Sources/Lib/A.swift": "public struct A { public init() {} }\n",
+        "Sources/Lib/B.swift": "import CLib\npublic func b() -> Int32 { _ = A(); return clib() }\n",
+        "Tests/LibTests/LibTests.swift": "import XCTest\nimport Lib\nfinal class LibTests: XCTestCase { func testB() { XCTAssertEqual(b(), 1) } }\n",
+    ]
+
+    private func run(_ executable: URL, _ arguments: [String]) throws -> (code: Int32, output: String) {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        process.waitUntilExit()
+        return (process.terminationStatus, output)
+    }
+
+    @Test("Indexing a package already built without an index store covers all of its sources",
+          .enabled(if: binary != nil, "sextant is not built — run `swift build` first"))
+    func indexesAPackageBuiltWithoutAStore() throws {
+        let created = FileManager.default.temporaryDirectory.appendingPathComponent("sextant-prebuilt-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: created, withIntermediateDirectories: true)
+        // Units record real paths, and the temporary directory is reached through a symlink.
+        let root = created.resolvingSymlinksInPath()
+        defer {
+            BuildProducts.removeIndexSnapshots(under: root)
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: IndexBuild.umbrellaDirectory(forRoot: root.path))
+            try? FileManager.default.removeItem(at: CompilationDatabase.entry(forRoot: root.path))
+        }
+        for (path, contents) in Self.files {
+            let file = root.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try contents.write(to: file, atomically: true, encoding: .utf8)
+        }
+
+        let env = URL(fileURLWithPath: "/usr/bin/env")
+        let ordinary = try run(env, ["swift", "build", "--build-tests", "--package-path", root.path])
+        try #require(ordinary.code == 0, "the ordinary build failed:\n\(ordinary.output)")
+
+        let index = try run(try #require(Self.binary), ["index", "--project", root.path])
+        #expect(index.code == 0, "\(index.output)")
+
+        let store = try #require(IndexStoreLocator.candidates(under: root).first {
+            $0.isUsable && $0.path.hasPrefix(IndexStoreLocator.indexBuildDirectory(ofPackage: root).path + "/")
+        }, "no store in sextant's own build tree:\n\(index.output)")
+        // Every file that compiles is a main file of some unit; headers and the manifest never are.
+        let mainFiles = try IndexStoreUnits.shared(libraryPath: nil).mainFiles(inStore: store.path)
+        let compiled = ["Sources/CLib/clib.c", "Sources/Lib/A.swift", "Sources/Lib/B.swift", "Tests/LibTests/LibTests.swift"]
+            .map { root.appendingPathComponent($0).path }
+        #expect(Set(compiled).subtracting(mainFiles).isEmpty, "missing from the store: \(Set(compiled).subtracting(mainFiles).sorted())")
+        #expect(CompilationDatabase.load(forRoot: root.path).map { ($0.file as NSString).lastPathComponent } == ["clib.c"])
     }
 }
 

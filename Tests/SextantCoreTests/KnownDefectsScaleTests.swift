@@ -17,12 +17,7 @@ struct KnownDefectsScaleTests {
     private static var binary: URL? {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let build = root.appendingPathComponent(".build")
-        for triple in (try? FileManager.default.contentsOfDirectory(atPath: build.path)) ?? [] {
-            let candidate = build.appendingPathComponent("\(triple)/debug/sextant")
-            if FileManager.default.isExecutableFile(atPath: candidate.path) { return candidate }
-        }
-        return nil
+        return BuildProducts.sextantBinary(under: root)
     }
 
     private struct Output {
@@ -80,12 +75,7 @@ struct KnownDefectsScaleTests {
         try? build.run()
         build.waitUntilExit()
         guard build.terminationStatus == 0 else { return nil }
-        let buildDirectory = root.appendingPathComponent(".build")
-        for triple in (try? FileManager.default.contentsOfDirectory(atPath: buildDirectory.path)) ?? [] {
-            let candidate = buildDirectory.appendingPathComponent("\(triple)/debug/index/store").path
-            if FileManager.default.fileExists(atPath: candidate) { return Fixture(root: root, store: candidate) }
-        }
-        return nil
+        return BuildProducts.indexStore(under: root).map { candidate in Fixture(root: root, store: candidate) }
     }
 
     // MARK: - Counts past the internal cap
@@ -96,9 +86,9 @@ struct KnownDefectsScaleTests {
     @Test("a symbol with more references than the internal cap is counted, or the cap is named")
     func referenceCapIsNamed() throws {
         let calls = (1...1200).map { "    _ = Widget(); // \($0)" }.joined(separator: "\n")
-        guard let fixture = buildFixture(name: "cap", files: [
+        let fixture = try #require(buildFixture(name: "cap", files: [
             "Sources/cap/a.swift": "public struct Widget { public init() {} }\npublic func many() {\n\(calls)\n}\n",
-        ]) else { return }
+        ]), "the throwaway package did not build, so nothing here would be checked")
 
         let result = try sextant(["refs", "Widget", "--project", fixture.root.path, "--index-store", fixture.store])
         let usages = try #require(result.stdout.split(separator: "\n").first(where: { $0.contains("usages:") }))
@@ -116,10 +106,10 @@ struct KnownDefectsScaleTests {
     /// The rival is a real copy of the good store with one unit removed.
     @Test("with several usable stores the choice is made explicitly, not by timestamp alone")
     func storeChoiceIsNotByTimestampAlone() throws {
-        guard let fixture = buildFixture(name: "pick", files: [
+        let fixture = try #require(buildFixture(name: "pick", files: [
             "Sources/pick/a.swift": "public struct Widget { public init() {} }\n",
             "Sources/pick/b.swift": "public func use() { _ = Widget() }\n",
-        ]) else { return }
+        ]), "the throwaway package did not build, so nothing here would be checked")
 
         let rivalIndex = fixture.root.appendingPathComponent(".build/index-build/host/debug/index")
         try? FileManager.default.createDirectory(at: rivalIndex, withIntermediateDirectories: true)
@@ -127,7 +117,8 @@ struct KnownDefectsScaleTests {
                                                        to: rivalIndex.appendingPathComponent("store")))
         let rivalUnits = rivalIndex.appendingPathComponent("store/v5/units")
         let units = try #require(try? FileManager.default.contentsOfDirectory(atPath: rivalUnits.path))
-        for unit in units where unit.hasPrefix("b.swift") {
+        // A unit is named after its object file: `b.swift.o-…` from one build system, `b.o-…` from the other.
+        for unit in units where unit.hasPrefix("b.") {
             try FileManager.default.removeItem(at: rivalUnits.appendingPathComponent(unit))
         }
         #expect(units.count > ((try? FileManager.default.contentsOfDirectory(atPath: rivalUnits.path))?.count ?? 0))
@@ -186,6 +177,7 @@ struct KnownDefectsScaleTests {
             let entry = derived.appendingPathComponent(name)
             let units = entry.appendingPathComponent("Index.noindex/DataStore/v5/units")
             try manager.createDirectory(at: units, withIntermediateDirectories: true)
+            try Data().write(to: units.appendingPathComponent("unit-\(name)"))
             try (["WorkspacePath": workspace] as NSDictionary)
                 .write(to: entry.appendingPathComponent("info.plist"))
             try manager.setAttributes([.modificationDate: Date().addingTimeInterval(age)],
@@ -199,14 +191,14 @@ struct KnownDefectsScaleTests {
             workspace: root.appendingPathComponent(".claude/worktrees/agent/App.xcodeproj").path,
             age: 0)
 
-        let chosen = DerivedDataLocator.dataStore(forProjectRoot: root.path, derivedData: derived.path)
-        #expect(chosen == mine)
-        #expect(chosen != worktree)
+        func chosen(forProjectRoot projectRoot: URL) -> [String] {
+            StoreSelection.resolve(DerivedDataLocator.candidates(forProjectRoot: projectRoot.path, derivedData: derived.path),
+                                   policy: nil).chosen.map(\.path)
+        }
+        #expect(chosen(forProjectRoot: root) == [mine])
 
         // From inside the worktree the same store is the right one: it holds that worktree's paths.
-        let fromWorktree = DerivedDataLocator.dataStore(
-            forProjectRoot: root.appendingPathComponent(".claude/worktrees/agent").path, derivedData: derived.path)
-        #expect(fromWorktree == worktree)
+        #expect(chosen(forProjectRoot: root.appendingPathComponent(".claude/worktrees/agent")) == [worktree])
     }
 
     /// The other half: when a foreign store is used anyway — `--index-store` names one, or another
@@ -214,9 +206,9 @@ struct KnownDefectsScaleTests {
     /// as "a closure, a local, or another kind of symbol".
     @Test("an answer emptied by scope names the store, not an invented reason")
     func foreignStoreIsNamedAsTheReason() throws {
-        guard let fixture = buildFixture(name: "wtfx", files: [
+        let fixture = try #require(buildFixture(name: "wtfx", files: [
             "Sources/wtfx/a.swift": "public struct Widget { public init() {} }\npublic func use() { _ = Widget() }\n",
-        ], subdirectory: ".claude/worktrees/agent") else { return }
+        ], subdirectory: ".claude/worktrees/agent"), "the throwaway package did not build, so nothing here would be checked")
         // The project is the checkout AROUND the worktree, so every record in the store is foreign.
         let outer = fixture.root.deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -233,12 +225,13 @@ struct KnownDefectsScaleTests {
     /// invalidates it, and nothing in the output says the answer came from a daemon.
     @Test("a file created after the daemon started is visible to it")
     func daemonSeesNewFiles() throws {
-        guard let fixture = buildFixture(name: "dmn", files: [
+        let fixture = try #require(buildFixture(name: "dmn", files: [
             "Sources/dmn/a.swift": "public struct First {}\n",
-        ]) else { return }
+        ]), "the throwaway package did not build, so nothing here would be checked")
 
         let daemon = Process()
-        daemon.executableURL = try #require(Self.binary)
+        let executable: URL = try #require(Self.binary)
+        daemon.executableURL = executable
         daemon.arguments = ["serve", "--project", fixture.root.path]
         daemon.standardOutput = FileHandle.nullDevice
         daemon.standardError = FileHandle.nullDevice
