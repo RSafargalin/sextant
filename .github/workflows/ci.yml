@@ -17,7 +17,16 @@ jobs:
   build-test:
     # macOS: the tool needs an Xcode toolchain and libIndexStore — the semantic layer cannot be tested on Linux.
     # macos-26: Package.swift requires tools-version 6.2, and Xcode 26 may be absent on macos-15.
-    runs-on: macos-26
+    # Run the 0.10.0 release PR and its merge commit on the dedicated Mac.
+    runs-on: >-
+      ${{ (
+        (github.event_name == 'pull_request' && github.base_ref == 'main'
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && (github.head_ref == 'claude/project-review-be2ae3'
+            || github.head_ref == 'chore/sextant-formula-0.10.0'))
+        || (github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && contains(github.event.head_commit.message, '[sextant-local-release-010]'))
+      ) && 'sextant-release-010' || 'macos-26' }}
     timeout-minutes: 30
 
     steps:
@@ -31,7 +40,8 @@ jobs:
           set -euo pipefail
           latest=$(/bin/ls -d /Applications/Xcode*.app | sort -V | tail -1)
           echo "Xcode: $latest"
-          sudo xcode-select -s "$latest"
+          export DEVELOPER_DIR="$latest/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           swift --version
           swift_version=$(swift --version 2>&1 | sed -n 's/.*Swift version \([0-9]*\.[0-9]*\).*/\1/p')
           swift_version=${swift_version%%$'\n'*}
@@ -42,6 +52,7 @@ jobs:
           fi
 
       - name: Build cache
+        if: runner.environment == 'github-hosted'
         uses: actions/cache@v4
         with:
           path: .build

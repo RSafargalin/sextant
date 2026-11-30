@@ -23,7 +23,8 @@ concurrency:
 
 jobs:
   release:
-    runs-on: macos-26
+    # The 0.10.0 tag uses the dedicated Mac for both automatic and manual release runs.
+    runs-on: ${{ (github.event.inputs.tag || github.ref_name) == 'v0.10.0' && 'sextant-release-010' || 'macos-26' }}
     timeout-minutes: 60
 
     steps:
@@ -41,7 +42,8 @@ jobs:
           set -euo pipefail
           latest=$(/bin/ls -d /Applications/Xcode*.app | sort -V | tail -1)
           echo "Xcode: $latest"
-          sudo xcode-select -s "$latest"
+          export DEVELOPER_DIR="$latest/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           swift --version
           swift_version=$(swift --version 2>&1 | sed -n 's/.*Swift version \([0-9]*\.[0-9]*\).*/\1/p')
           swift_version=${swift_version%%$'\n'*}
