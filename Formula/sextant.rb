@@ -11,8 +11,8 @@ class Sextant < Formula
   # Updated per release from the block that release.yml prints into the GitHub Release notes.
   # No explicit `version`: Homebrew scans it from the URL, and a second copy would be one more
   # place to forget on release day.
-  url "https://github.com/RSafargalin/sextant/releases/download/v0.9.1/sextant-0.9.1-macos-universal.tar.gz"
-  sha256 "030d00579a0558f3cad503464d8904ff193bc51147de14c206a11927f914f68d"
+  url "https://github.com/RSafargalin/sextant/releases/download/v0.10.0/sextant-0.10.0-macos-universal.tar.gz"
+  sha256 "197ddbbfb81742231175c7791165d13add74fb1cfbca885bf8c489ee640fac4a"
   license "Apache-2.0"
 
   # The binary targets macOS 13+ (see platforms in Package.swift).
