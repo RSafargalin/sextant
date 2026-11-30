@@ -17,6 +17,11 @@ on:
 permissions:
   contents: write
 
+defaults:
+  run:
+    # Script paths include the self-hosted runner's installation directory.
+    shell: bash --noprofile --norc -eo pipefail "{0}"
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -100,7 +105,7 @@ jobs:
       # semantic and C-family tests skip themselves, and a green run would check nothing.
       - name: Prepare the fixture (index store + compile flags)
         # In the home the tests start from (see Makefile and Tests/TestHome), not the runner's own.
-        run: CFFIXED_USER_HOME="$PWD/.build/fixture-home" $(swift build --show-bin-path)/sextant index --project Tests/Fixtures/IndexFixture
+        run: CFFIXED_USER_HOME="$PWD/.build/fixture-home" "$(swift build --show-bin-path)/sextant" index --project Tests/Fixtures/IndexFixture
 
       - name: Tests
         run: swift test

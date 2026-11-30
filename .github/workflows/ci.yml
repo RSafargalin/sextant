@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    # Script paths include the self-hosted runner's installation directory.
+    shell: bash --noprofile --norc -eo pipefail "{0}"
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -67,7 +72,7 @@ jobs:
       # the run was green about code nobody had exercised.
       - name: Prepare the fixture (index store + compile flags)
         # In the home the tests start from (see Makefile and Tests/TestHome), not the runner's own.
-        run: CFFIXED_USER_HOME="$PWD/.build/fixture-home" $(swift build --show-bin-path)/sextant index --project Tests/Fixtures/IndexFixture
+        run: CFFIXED_USER_HOME="$PWD/.build/fixture-home" "$(swift build --show-bin-path)/sextant" index --project Tests/Fixtures/IndexFixture
 
       # The semantic integration test and the MCP protocol e2e test need a built binary and a
       # toolchain; the runner has both, so green here means the layer was genuinely exercised.
@@ -75,13 +80,13 @@ jobs:
         run: swift test
 
       - name: Hygiene self-check (dogfood)
-        run: CFFIXED_USER_HOME="$PWD/.build/fixture-home" $(swift build --show-bin-path)/sextant lint --project . --rules sextant-rules.json
+        run: CFFIXED_USER_HOME="$PWD/.build/fixture-home" "$(swift build --show-bin-path)/sextant" lint --project . --rules sextant-rules.json
 
       # The store `sextant index` built for the fixture above is the one checked; a second build
       # into the fixture's `.build` would add a second store and leave the choice to a policy.
       - name: Golden — semantic regressions on the fixture
         run: |
-          CFFIXED_USER_HOME="$PWD/.build/fixture-home" $(swift build --show-bin-path)/sextant golden \
+          CFFIXED_USER_HOME="$PWD/.build/fixture-home" "$(swift build --show-bin-path)/sextant" golden \
             --project Tests/Fixtures/IndexFixture \
             --spec Tests/Fixtures/IndexFixture/golden.json
 
@@ -89,6 +94,6 @@ jobs:
       - name: Bench (not gating)
         continue-on-error: true
         run: |
-          $(swift build --show-bin-path)/sextant index --project . >/dev/null 2>&1 || true
-          $(swift build --show-bin-path)/sextant bench --project . \
+          "$(swift build --show-bin-path)/sextant" index --project . >/dev/null 2>&1 || true
+          "$(swift build --show-bin-path)/sextant" bench --project . \
             --symbols RepoMap,IndexStore,RuleEngine --iterations 10
