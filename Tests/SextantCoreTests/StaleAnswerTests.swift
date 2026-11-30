@@ -227,6 +227,7 @@ struct StaleAnswerTests {
         try package.write("Sources/stale/Use.swift", "// one\n// two\n" + (try package.text("Sources/stale/Use.swift")))
         let stale = try refs("work", in: package)
 
+        #expect(stale.staleness?["symbolResolutionVerified"] as? Bool == false)
         let uses = stale.references.filter { $0.file == "Use.swift" }
         #expect(uses.map(\.line) == [5, 9])
         #expect(uses.allSatisfy { $0.unconfirmed == nil })
@@ -234,6 +235,7 @@ struct StaleAnswerTests {
         let text = try package.sextant("refs", "work", "--full")
         #expect(text.output.contains("Sources/stale/Use.swift:5:10  kept.work()"), "\(text.output)")
         #expect(text.output.contains("2 position(s) moved to their current lines"), "\(text.output)")
+        #expect(text.output.contains("symbol relationships and counts come from the previous build"))
     }
 
     @Test("lines inserted above uses after Cyrillic, an emoji and a tab: columns stay in UTF-16 units",

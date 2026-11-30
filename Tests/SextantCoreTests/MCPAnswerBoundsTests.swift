@@ -166,6 +166,22 @@ struct MCPAnswerBoundsTests {
         #expect(shallow.isError || shallow.text.contains("⚠ depth 0 is below the minimum of 1; 1 was used"), "\(shallow.text)")
     }
 
+    @Test("MCP api reports the file limit of the requested scope", .enabled(if: hasBinary))
+    func apiCoverageUsesRequestedScope() throws {
+        let root = try write([
+            ".sextant.json": #"{"scope":"Sources/Small","maxFiles":1}"#,
+            "Sources/Small/S.swift": "public struct Only {}",
+            "Sources/Large/A.swift": "public struct First {}",
+            "Sources/Large/Z.swift": "public struct Desired {}",
+        ], name: "api-coverage")
+        defer { remove(root) }
+
+        let answer = try callTool("api", ["scope": "Sources/Large", "type": "Desired"], project: root)
+        #expect(!answer.isError)
+        #expect(answer.text.contains("was found in the files scanned"))
+        #expect(answer.text.contains("covered 1 of 2 file(s)"))
+    }
+
     @Test("lint over MCP states how many violations it did not print", .enabled(if: hasBinary))
     func lintStatesItsCut() throws {
         let body = (1...250).map { "    let value\($0) = try! make()" }.joined(separator: "\n")

@@ -55,6 +55,8 @@ public enum IndexFreshness {
         /// text, which exist now. They are among `changedFiles`, with no indexed text: the store
         /// holds nothing, or something older than the snapshot, for them.
         public var notBuiltFiles: [String] = []
+        /// Files with errors that have a unit for their current text in the reported failed build.
+        public var indexedFilesWithErrors: [String] = []
         /// When a `sextant index` run for the project started that has not finished — still
         /// building, or stopped before it recorded what it built. The stores may then be partial,
         /// so the index is not fresh on either basis.
@@ -134,15 +136,19 @@ public enum IndexFreshness {
                 let files = filesWithErrors.isEmpty ? ""
                     : " (errors in \(filesWithErrors.prefix(limit).joined(separator: ", "))"
                       + (filesWithErrors.count > limit ? " and \(filesWithErrors.count - limit) more" : "") + ")"
-                if notBuiltFiles.isEmpty {
-                    reasons.append("the build it came from failed with code \(failedBuildStatus)\(files) — "
-                                   + "files that did not compile are indexed as they were before")
-                } else {
+                var clauses: [String] = []
+                if !notBuiltFiles.isEmpty {
                     let named = notBuiltFiles.prefix(limit).joined(separator: ", ")
                     let more = notBuiltFiles.count > limit ? " and \(notBuiltFiles.count - limit) more" : ""
-                    reasons.append("the build it came from failed with code \(failedBuildStatus)\(files) — "
-                                   + "\(notBuiltFiles.count) file(s) it did not compile are not indexed: \(named)\(more)")
+                    clauses.append("\(notBuiltFiles.count) file(s) it did not compile are not indexed: \(named)\(more)")
                 }
+                if !indexedFilesWithErrors.isEmpty {
+                    clauses.append("\(indexedFilesWithErrors.count) file(s) with errors are indexed as the compiler read them — "
+                                   + "an occurrence it could not resolve there may be missing")
+                }
+                if clauses.isEmpty { clauses.append("current index coverage of the failed build could not be confirmed") }
+                reasons.append("the build it came from failed with code \(failedBuildStatus)\(files) — "
+                               + clauses.joined(separator: "; "))
             }
             return reasons
         }
@@ -256,6 +262,10 @@ public enum IndexFreshness {
                     report.indexedContent.merge(difference.indexedContent) { first, _ in first }
                 }
                 report.notBuiltFiles = notBuilt
+                if let build = failed?.build, let missing = build.filesNotBuilt {
+                    let absent = Set(missing).union(notBuilt)
+                    report.indexedFilesWithErrors = build.filesWithErrors.filter { !absent.contains($0) }
+                }
                 for file in notBuilt { report.indexedContent[file] = nil }
                 return report
             }

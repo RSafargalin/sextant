@@ -8,12 +8,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The stability contract covers **CLI flags, JSON output schemas, MCP tool names and their
-input schemas, and exit codes**. Breaking any of those requires a major version bump.
+input schemas, and exit codes**. Breaking any of those requires a minor version bump before 1.0 and a major bump from 1.0 onward.
 Human-readable text output is not covered — parse `--json`, not prose.
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-11-30
+
+### Upgrade notes
+
+- Columns in CLI, JSON, and MCP responses are now 1-based UTF-16 code units. A position may omit
+  `column` when the source line is unavailable.
+- A stale index can relocate occurrences by matching source text. Its counts and symbol
+  relationships still describe the indexed build, as indicated by
+  `staleness.symbolResolutionVerified: false` in JSON.
+- The CLI now rejects invalid options and values that previously fell back to defaults. MCP
+  clients should handle JSON-RPC errors for invalid requests and tool arguments.
+- Re-run `sextant index` to refresh the project's index and C-family compiler flags after
+  upgrading.
+
 ### Added
+
+- `api --type` accepts simple and qualified names for nested public types. The result preserves
+  surrounding build conditions and generic constraints. A member query names the types that own it.
+- Snapshot freshness outside Git checks file content even when the size and modification time
+  are unchanged. Diagnostics about a failed build take its compiler errors and index coverage
+  from that same build.
+- The text output of `api` and the MCP tool apply their budget before adding each file. The MCP
+  tool reports the file limit against the requested scope and qualifies type lookups when the
+  scan is incomplete.
 
 - **Operators and precedence groups are part of the surface.** `api`, `map` and `changed` now list
   `infix operator >>> : CompositionPrecedence`, `prefix operator √` and
@@ -36,7 +59,9 @@ Human-readable text output is not covered — parse `--json`, not prose.
   do not match; a lexical identifier match outside comments and literals in Objective-C, C and
   C++. When a changed Swift file's declarations changed (added, removed, signature) — or a C-family
   header changed — the answer says that uses elsewhere may now resolve differently and names the
-  files; a body-only edit says nothing of the kind. `--json` only gains keys: `indexedLine` and
+  files. The relationships and counts always come from the indexed build, including after
+  edits within a body. The JSON staleness note states this with `symbolResolutionVerified: false`.
+  `--json` gains keys: `indexedLine` and
   `unconfirmed` on a position, and a `staleness` object (`changedFiles`, `declarationsChanged`,
   `candidates`, `candidateCount`, `candidateMatching`) on each hit of `refs`/`defs`/`callers`, on
   `context` and on `blast` (which also gains `unconfirmedFiles`); for the commands whose JSON is a

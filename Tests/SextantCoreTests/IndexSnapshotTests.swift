@@ -230,6 +230,30 @@ struct IndexSnapshotTests {
         #expect(report.reasons().contains { $0.contains("failed with code 1") && $0.contains("Sources/demo/B.swift") })
     }
 
+    @Test("A failed store cannot borrow another store's coverage of its compiler errors")
+    func failedBuildCoverageStaysWithItsStore() throws {
+        let project = try Project(git: false)
+        let otherStore = project.root.appendingPathComponent(".build/other")
+        try FileManager.default.copyItem(at: project.store, to: otherStore)
+        let sources = try IndexSnapshot.sources(ofProject: project.root.path).get()
+        let erroneous = "Sources/demo/A.swift"
+        for (store, missing) in [(project.store, nil), (otherStore, [] as [String]?)] {
+            let fingerprint = try #require(StoreFingerprint.of(store: store.path))
+            let build = BuildRecord(toolchain: nil, manifests: [:], exitStatus: 1, testsBuilt: false,
+                                    filesWithErrors: [erroneous], filesNotBuilt: missing)
+            try IndexSnapshot(projectRoot: project.root.path, storePath: store.path, sources: sources,
+                              store: fingerprint, build: build).save(home: project.home)
+        }
+
+        let unknown = IndexFreshness.report(storePaths: [project.store.path, otherStore.path],
+                                             projectRoot: project.root.path, home: project.home)
+        #expect(unknown.indexedFilesWithErrors.isEmpty)
+        #expect(unknown.reasons().contains { $0.contains("coverage of the failed build could not be confirmed") })
+        let known = IndexFreshness.report(storePaths: [otherStore.path, project.store.path],
+                                           projectRoot: project.root.path, home: project.home)
+        #expect(known.indexedFilesWithErrors == [erroneous])
+    }
+
     @Test("After a failed build, a source it did not compile is not indexed, whatever its content")
     func sourcesAFailedBuildDidNotCompileAreNotIndexed() throws {
         let project = try Project(git: true)
@@ -464,6 +488,22 @@ struct IndexSnapshotTests {
         let report = project.report()
         #expect(report.state == .stale)
         #expect(report.changedFiles == ["Sources/demo/A.swift", "Sources/demo/B.swift", "Sources/demo/D.swift"])
+    }
+
+    @Test("Outside git: content changes are detected when size and modification time are preserved")
+    func restoredModificationTimeDoesNotHideAnEdit() throws {
+        let project = try Project(git: false)
+        let path = "Sources/demo/A.swift"
+        let file = project.root.appendingPathComponent(path)
+        let modificationDate = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: modificationDate], ofItemAtPath: file.path)
+        try project.recordSnapshot()
+
+        try project.write(path, "struct X {}\n")
+        try FileManager.default.setAttributes([.modificationDate: modificationDate], ofItemAtPath: file.path)
+        let report = project.report()
+        #expect(report.state == .stale)
+        #expect(report.changedFiles == [path])
     }
 
     // MARK: - parsing

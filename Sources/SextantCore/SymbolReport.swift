@@ -312,6 +312,8 @@ public enum SymbolReport {
         }.count
         let unconfirmed = positions.filter { !$0.isConfirmed }.count
         var body: [String] = extra.map { "\(style.level1)\($0)" }
+        body.append("\(style.level1)symbol relationships and counts come from the previous build. "
+                    + "Matching a line locates it in the current text without verifying which symbol it resolves to")
         if mapped > 0 {
             body.append("\(style.level1)\(mapped) position(s) moved to their current lines "
                         + "(the lines themselves are unchanged since indexing)")
@@ -337,7 +339,6 @@ public enum SymbolReport {
             body.append("\(style.level1)declarations changed since indexing in \(named)\(more) — uses elsewhere may now "
                         + "resolve to a different symbol (overloads, shadowing), which the index cannot show")
         }
-        guard !body.isEmpty else { return [] }
         let header = "\(style.headerPrefix)⚠ stale index: \(note.changedFiles.count) file(s) changed since it was built; "
             + "positions are stated against the current text — run `sextant index` to refresh"
         return [header] + body + (style.separatesHits ? [""] : [])

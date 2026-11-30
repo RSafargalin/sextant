@@ -75,12 +75,16 @@ public struct Staleness: Sendable, Codable, Equatable {
     public let candidateCount: Int
     /// How the matches were found.
     public let candidateMatching: String
+    /// Whether symbol resolution was checked against the current source. Moving a stored position
+    /// by text alone can preserve its coordinates even when the symbol at that position changes.
+    public var symbolResolutionVerified: Bool? = false
 
     /// The same note with only the listed candidates that satisfy `keep`, counted as listed.
     public func keepingCandidates(where keep: (Candidate) -> Bool) -> Staleness {
         let kept = candidates.filter(keep)
         return Staleness(changedFiles: changedFiles, declarationsChanged: declarationsChanged,
-                         candidates: kept, candidateCount: kept.count, candidateMatching: candidateMatching)
+                         candidates: kept, candidateCount: kept.count, candidateMatching: candidateMatching,
+                         symbolResolutionVerified: symbolResolutionVerified)
     }
 
     public static let matching = "identifier tokens in Swift (not comments or string literals); "

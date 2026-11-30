@@ -39,7 +39,8 @@ public struct IndexSnapshot: Codable, Sendable, Equatable {
     /// After a failed build it also records the sources the build left without a unit for their
     /// present text — never compiled, or compiled before they last changed — read from the store's
     /// units (`unitTimes`, by default from the store itself): those are not indexed, whatever the
-    /// snapshot says about their content.
+    /// snapshot says about their content. A file with errors that got a unit is indexed as the
+    /// compiler read it.
     public static func afterBuild(store storePath: String, projectRoot: String, sources: SourceSnapshot,
                                   exitStatus: Int32, testsBuilt: Bool, buildLog: String,
                                   toolchain: ToolchainIdentity?, libraryPath: String? = nil,
@@ -50,8 +51,7 @@ public struct IndexSnapshot: Codable, Sendable, Equatable {
         var notBuilt: [String]?
         if exitStatus != 0,
            let times = unitTimes?() ?? BuildRecord.unitTimes(ofStore: storePath, libraryPath: libraryPath) {
-            notBuilt = BuildRecord.filesNotBuilt(projectRoot: root, testsBuilt: testsBuilt, unitTimes: times,
-                                                 filesWithErrors: withErrors)
+            notBuilt = BuildRecord.filesNotBuilt(projectRoot: root, testsBuilt: testsBuilt, unitTimes: times)
         }
         let build = BuildRecord(toolchain: toolchain, manifests: BuildRecord.manifestHashes(projectRoot: root),
                                 exitStatus: exitStatus, testsBuilt: testsBuilt,
@@ -225,8 +225,10 @@ public struct BuildRecord: Codable, Sendable, Equatable {
     /// compile job can take files with no error of their own down with it.
     public let filesWithErrors: [String]
     /// After a failed build, the sources it left without a unit for their present text, relative
-    /// to the project root: never compiled, compiled before they last changed, or reported with an
-    /// error. nil after a successful build, or when the store's units could not be read.
+    /// to the project root: never compiled, or compiled before they last changed. A file the build
+    /// reported an error in but still wrote a unit for after its last change is not among them —
+    /// the store holds what the compiler read of its present text. nil after a successful build,
+    /// or when the store's units could not be read.
     public let filesNotBuilt: [String]?
 
     public init(toolchain: ToolchainIdentity?, manifests: [String: String], exitStatus: Int32,
@@ -259,12 +261,12 @@ public struct BuildRecord: Codable, Sendable, Equatable {
     }
 
     /// The sources a unit can be built from that have no unit written after their last change —
-    /// never compiled, or left as an earlier build compiled them — together with the files the
-    /// build reported errors in, relative to the project root and sorted. Test sources count only
-    /// when the build built the tests.
-    public static func filesNotBuilt(projectRoot: URL, testsBuilt: Bool, unitTimes: [String: Date],
-                                     filesWithErrors: [String]) -> [String] {
-        var result = Set(filesWithErrors)
+    /// never compiled, or left as an earlier build compiled them — relative to the project root
+    /// and sorted. Decided by what the store holds, file by file: a file the build reported errors
+    /// in counts only when it has no such unit either. Test sources count only when the build
+    /// built the tests.
+    public static func filesNotBuilt(projectRoot: URL, testsBuilt: Bool, unitTimes: [String: Date]) -> [String] {
+        var result = Set<String>()
         for file in StoreCoverage.unitSources(under: projectRoot, includeTests: testsBuilt) {
             let path = file.resolvingSymlinksInPath().path
             let modified = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date

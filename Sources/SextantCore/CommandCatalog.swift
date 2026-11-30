@@ -191,7 +191,7 @@ public enum CommandCatalog {
             name: "api", summary: "public surface of a package, subdirectory, or type",
             group: navigationGroup,
             flags: [project, FlagSpec("--package", takesValue: true, "package name"),
-                    FlagSpec("--type", takesValue: true, "type name — only that type"),
+                    FlagSpec("--type", takesValue: true, "type name, simple or qualified (Outer.Inner) — including nested types"),
                     apiBudget, scope, maxFiles, exclude, json],
             details: ["A replacement for reading sources: signatures and doc summaries in one call.",
                       "The surface is unbounded by default — a contract cut in silence is not one.",

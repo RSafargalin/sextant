@@ -379,9 +379,9 @@ private func handleMCP(method: String, id: Any?, params: [String: Any], context:
 /// reads as complete.
 private func fileLimit(_ context: ToolContext) -> Int { max(1, context.config?.maxFiles ?? ProjectConfig.defaultMaxFiles) }
 
-private func scaleNoteMCP(_ context: ToolContext, includeTests: Bool = false) -> [String] {
+private func scaleNoteMCP(_ context: ToolContext, root: String? = nil, includeTests: Bool = false) -> [String] {
     let limit = fileLimit(context)
-    let total = SwiftSources.boundedCount(under: URL(fileURLWithPath: context.project, isDirectory: true),
+    let total = SwiftSources.boundedCount(under: URL(fileURLWithPath: root ?? context.project, isDirectory: true),
                                           includeTests: includeTests)
     guard total > limit else { return [] }
     return ["⚠ covered \(limit) of \(total) file(s) — the walk stops at maxFiles \(limit) "
@@ -645,7 +645,7 @@ private func callMCPTool(name: String, args: [String: Any], context: ToolContext
             // default: the CLI can afford to hand a person three megabytes, a tool call cannot.
             tokenBudget: raisedBudget.value
         )
-        let bounded = scaleNoteMCP(context)
+        let bounded = scaleNoteMCP(context, root: root)
         let cxxHeaders = IndexDeclarations.publicHeaderSummaries(root: rootURL, index: index, package: package,
                                                                  fileLimit: fileLimit(context)).cxxHeaders
         let unanswered = IndexDeclarations.cxxHeaderSummaries(cxxHeaders, root: rootURL,

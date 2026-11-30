@@ -103,7 +103,7 @@ bodies there is `body`.
 
 ## Status
 
-Working CLI and MCP server, version 0.9.x. 28 commands:
+Working CLI and MCP server, version 0.10.x. 28 commands:
 
 | Command | What it does | Layer |
 |---|---|---|
@@ -166,9 +166,12 @@ to be a refusal instead, which answered a question about the first four thousand
 nothing at all.
 
 `api` is separate: a public surface is a contract, so it is **not** cut by default however large it
-is. `--budget <tokens>` bounds it when you want that, and the header then states what was left out
-(`⚠ truncated: 1384 file(s) with 13778 declaration(s) left out by --budget 6000 tok`). Over MCP the
-budget does have a default — an agent reads the answer into a context window.
+is. `--budget <tokens>` bounds the text output in whole files and the header names the number
+left out. The JSON output is bounded by `--max-files`. Over MCP the text budget has a default
+because an agent reads the answer into a context window.
+
+For changes to a Swift conditional-compilation expression, use `git diff` alongside `changed`.
+The Swift declaration diff can miss changes to an outer `#if` guarding a nested branch or `#else`.
 
 ### Pattern syntax (`search`, `lint`)
 
@@ -317,6 +320,7 @@ for it, the place is listed apart as a candidate the index does not confirm, and
      • Sources/snap/Use.swift:7:12  [unconfirmed: line changed since indexing, line number as indexed]
 
 ── ⚠ stale index: 2 file(s) changed since it was built; positions are stated against the current text — run `sextant index` to refresh
+   symbol relationships and counts come from the previous build. Matching a line locates it in the current text without verifying which symbol it resolves to
    1 position(s) moved to their current lines (the lines themselves are unchanged since indexing)
    1 position(s) unconfirmed, marked [unconfirmed]: their line changed or their file is gone since indexing — not verifiable against the current text
    not in the index — 'work' written in changed files (text match only: same name, possibly another symbol; not counted above): 3
@@ -331,7 +335,9 @@ lexical identifier match outside comments and literals in Objective-C, C and C++
 changed declarations appears when a changed Swift file gained, lost or re-signed a declaration, or a
 C-family header changed; an edit inside bodies does not raise it. `--json` gains `indexedLine` and
 `unconfirmed` on a position and a `staleness` object on each hit (on `context` and `blast` too);
-nothing else changes, and on a fresh index the output is byte-for-byte what it is without this.
+`staleness.symbolResolutionVerified` is `false` because the relationships and counts come from
+the indexed build. A matched line locates the occurrence in the current text. Rebuild the index
+to verify what it resolves to now.
 The text a file was indexed from comes from git's objects for a file that was clean when indexed;
 for one that was dirty (and for every source outside git) `sextant index` keeps a copy in
 `~/Library/Caches/sextant/index-snapshot-text/`. Stores judged by build time keep the plain label:
@@ -376,7 +382,7 @@ tap rather than homebrew-core.
 **2. Prebuilt binary from a release** — macOS universal (arm64 + x86_64), no Homebrew:
 
 ```bash
-V=0.9.1
+V=0.10.0
 curl -fsSL -O "https://github.com/RSafargalin/sextant/releases/download/v$V/sextant-$V-macos-universal.tar.gz"
 shasum -a 256 "sextant-$V-macos-universal.tar.gz"   # compare with the sha256 in the release notes
 tar -xzf "sextant-$V-macos-universal.tar.gz"

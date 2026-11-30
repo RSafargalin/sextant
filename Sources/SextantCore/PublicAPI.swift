@@ -4,8 +4,9 @@ import Foundation
 /// Computed syntactically with SwiftSyntax, without a build.
 public enum PublicAPI {
     /// Structured summaries of the public surface — for `--json`.
-    /// `type` filters top-level declarations by name (`api --type X`); it may return several
-    /// declarations with that name across different files.
+    /// `type` narrows it to one type (`api --type X`), as `TypeFilter` decides: a type at any depth
+    /// by its simple or qualified name, every one that matches, each nested one under its
+    /// qualified name.
     /// Public surface. `index`, when given, adds the non-Swift targets: their public headers,
     /// read from the compiler index. Without it the result is exactly what it was before.
     /// `compileDatabaseRoot` is where the C++ compile flags are looked up; it differs from
@@ -33,24 +34,36 @@ public enum PublicAPI {
         // Filter here rather than only when rendering: `--json` serialises these summaries
         // straight through, and a surface that differs between the text and the machine
         // contract is two answers to one question.
-        let swift = surface(of: parsed).compactMap { file -> FileSummary? in
-            guard let type else { return file }
-            let kept = file.declarations.filter { $0.name == type }
-            return kept.isEmpty ? nil : FileSummary(relativePath: file.relativePath, package: file.package, declarations: kept)
-        }
+        let swift = surface(of: parsed)
 
         let fromIndex = IndexDeclarations.publicHeaderSummaries(root: root, index: index, package: package, fileLimit: fileLimit)
         var headers = fromIndex.summaries
         // C++ headers carry no access level in the index, so they are read through clang instead.
         headers += IndexDeclarations.cxxHeaderSummaries(fromIndex.cxxHeaders, root: root,
                                                         compileDatabaseRoot: compileDatabaseRoot ?? projectRoot).summaries
-        if let type {
-            headers = headers.compactMap { summary in
-                let kept = summary.declarations.filter { $0.name == type }
-                return kept.isEmpty ? nil : FileSummary(relativePath: summary.relativePath, package: summary.package, declarations: kept)
-            }
-        }
-        return swift + headers
+        guard let type else { return swift + headers }
+        return TypeFilter.matches(of: type, in: swift) + TypeFilter.matches(of: type, in: headers)
+    }
+
+    /// What a `--type` filter that matched no type answers, judged against the whole surface: that
+    /// the name is a member (and of which types), or that nothing of that name is there at all.
+    public static func unmatchedType(
+        _ type: String,
+        projectRoot: String,
+        package: String?,
+        index: FileSymbolIndex? = nil,
+        compileDatabaseRoot: String? = nil,
+        fileLimit: Int? = nil
+    ) -> String {
+        let surface = summaries(projectRoot: projectRoot, package: package, index: index,
+                                compileDatabaseRoot: compileDatabaseRoot, fileLimit: fileLimit)
+        let owners = TypeFilter.owners(ofMember: type, in: surface)
+        if !owners.isEmpty { return memberNotType(type, owners: owners) }
+        let root = URL(fileURLWithPath: projectRoot, isDirectory: true)
+        let limited = fileLimit.map { SwiftSources.boundedCount(under: root, includeTests: false) > $0 } ?? false
+        return limited
+            ? "No public declaration named '\(type)' was found in the files scanned. The file limit left out part of the scope."
+            : missingType(type)
     }
 
     public static func generate(
@@ -65,7 +78,10 @@ public enum PublicAPI {
     ) -> String {
         let surface = summaries(projectRoot: projectRoot, package: package, type: type, cache: cache,
                                 index: index, compileDatabaseRoot: compileDatabaseRoot, fileLimit: fileLimit)
-        if let type, surface.isEmpty { return missingType(type) }
+        if let type, surface.isEmpty {
+            return unmatchedType(type, projectRoot: projectRoot, package: package, index: index,
+                                 compileDatabaseRoot: compileDatabaseRoot, fileLimit: fileLimit)
+        }
         return render(surface, budget: tokenBudget)
     }
 
@@ -73,6 +89,14 @@ public enum PublicAPI {
     /// statement about the code — not an empty surface, which would be one about the type.
     public static func missingType(_ type: String) -> String {
         "No public declaration named '\(type)' here (neither a type nor any other declaration)."
+    }
+
+    /// What a `--type` filter naming a member answers: whose member it is, and that the filter
+    /// takes a type.
+    public static func memberNotType(_ type: String, owners: [String]) -> String {
+        let listed = owners.map { "'\($0)'" }.joined(separator: ", ")
+        return "'\(type)' is not a type here: it is a public member of \(listed). --type takes a type — "
+            + "`--type \(owners[0])` shows it with the rest of that type."
     }
 
     /// Why a `--package` filter cannot be answered — no package of that name under the root, with
@@ -96,20 +120,25 @@ public enum PublicAPI {
         var omittedDeclarations = 0
 
         for packageName in packages.keys.sorted() {
+            let heading = "\n## \(packageName)"
             var packageBlock = ""
             for file in (packages[packageName] ?? []).sorted(by: { $0.relativePath < $1.relativePath }) {
-                if let budgetChars, body.count + packageBlock.count > budgetChars {
+                var fileBlock = ""
+                var fileTotal = 0
+                for declaration in file.declarations where isVisible(declaration) {
+                    render(declaration, depth: 1, into: &fileBlock, total: &fileTotal)
+                }
+                guard fileTotal > 0 else { continue }
+                let block = "\n\(file.relativePath)\n\(fileBlock)"
+                if let budgetChars, body.count + heading.count + packageBlock.count + block.count > budgetChars {
                     omittedFiles += 1
-                    omittedDeclarations += count(file.declarations)
+                    omittedDeclarations += fileTotal
                     continue
                 }
-                var fileBlock = ""
-                for declaration in file.declarations where isVisible(declaration) {
-                    render(declaration, depth: 1, into: &fileBlock, total: &total)
-                }
-                if !fileBlock.isEmpty { packageBlock += "\n\(file.relativePath)\n\(fileBlock)" }
+                packageBlock += block
+                total += fileTotal
             }
-            if !packageBlock.isEmpty { body += "\n## \(packageName)\(packageBlock)" }
+            if !packageBlock.isEmpty { body += heading + packageBlock }
         }
         var header = "# Public API  •  declarations: \(total)"
         if omittedFiles > 0 {
@@ -130,11 +159,6 @@ public enum PublicAPI {
         }
     }
 
-    /// Declarations including members — what a file contributes to the surface.
-    private static func count(_ declarations: [Declaration]) -> Int {
-        declarations.reduce(0) { $0 + 1 + count($1.members) }
-    }
-
     private static func docSuffix(_ declaration: Declaration) -> String {
         guard let doc = declaration.docSummary else { return "" }
         return "  — " + String(doc.prefix(72))
@@ -144,10 +168,11 @@ public enum PublicAPI {
     /// less the conformances of types the files declare but do not make public. Files left with
     /// nothing are dropped.
     static func surface(of files: [FileSummary]) -> [FileSummary] {
-        let hidden = nonPublicTypes(in: files)
+        let hiddenByPackage = Dictionary(grouping: files, by: \.package).mapValues(nonPublicTypes(in:))
         return files.compactMap { file in
+            let hidden = hiddenByPackage[file.package] ?? []
             let declarations = file.declarations
-                .filter { isVisible($0) && !conformsOnlyHidden($0, hidden: hidden) }
+                .filter { isVisible($0) && !isHiddenExtension($0, hidden: hidden) }
                 .map(visibleMembers(of:))
             return declarations.isEmpty ? nil
                 : FileSummary(relativePath: file.relativePath, package: file.package, declarations: declarations)
@@ -170,13 +195,14 @@ public enum PublicAPI {
         return declaration.members.contains { $0.access == .public } || !declaration.extensionParts.conformances.isEmpty
     }
 
-    /// An extension whose only contribution is a conformance that cannot leave the module: of a
-    /// type the files declare and never make public, or to protocols that all are.
-    private static func conformsOnlyHidden(_ declaration: Declaration, hidden: Set<String>) -> Bool {
-        guard declaration.kind == .extensionKind, declaration.access != .public,
-              !declaration.members.contains(where: { $0.access == .public }) else { return false }
+    /// An extension of a non-public type, or an extension that only adds non-public conformances.
+    private static func isHiddenExtension(_ declaration: Declaration, hidden: Set<String>) -> Bool {
+        guard declaration.kind == .extensionKind else { return false }
         let parts = declaration.extensionParts
         if hidden.contains(typePath(parts.extendedType)) { return true }
+        guard declaration.access != .public, !declaration.members.contains(where: { $0.access == .public }) else {
+            return false
+        }
         return !parts.conformances.isEmpty && parts.conformances.allSatisfy { hidden.contains(typePath($0)) }
     }
 
@@ -186,7 +212,8 @@ public enum PublicAPI {
         var reachable: [String: Bool] = [:]
         func visit(_ declarations: [Declaration], prefix: String, parentPublic: Bool) {
             for declaration in declarations where declaration.kind.isType && declaration.kind != .extensionKind {
-                let path = prefix.isEmpty ? declaration.name : "\(prefix).\(declaration.name)"
+                let name = typePath(declaration.name)
+                let path = prefix.isEmpty ? name : "\(prefix).\(name)"
                 let isPublic = parentPublic && declaration.access == .public
                 reachable[path] = (reachable[path] ?? false) || isPublic
                 visit(declaration.members, prefix: path, parentPublic: isPublic)
@@ -198,7 +225,7 @@ public enum PublicAPI {
 
     /// A type as written (`Foo<Int>`, `Outer.Inner`) reduced to its qualified name.
     private static func typePath(_ written: String) -> String {
-        Declaration.topLevelPrefix(of: written, endingAt: "<").trimmingCharacters(in: .whitespaces)
+        TypeFilter.components(written).joined(separator: ".")
     }
 
     /// The same rule applied inside a declaration. Without it the text answer and `--json` state

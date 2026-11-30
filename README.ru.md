@@ -103,7 +103,7 @@ swift-nio, swift-syntax) на закреплённых ревизиях. Пол�
 
 ## Статус
 
-Рабочий CLI и MCP-сервер, версия 0.9.x. 28 команд:
+Рабочий CLI и MCP-сервер, версия 0.10.x. 28 команд:
 
 | Команда | Что делает | Слой |
 |---|---|---|
@@ -165,10 +165,13 @@ swift-nio, swift-syntax) на закреплённых ревизиях. Пол�
 ответом была пустота.
 
 `api` стоит отдельно: публичная поверхность — это контракт, поэтому по умолчанию она **не**
-урезается, какой бы большой ни была. `--budget <токены>` её ограничивает, если это нужно, и тогда
-заголовок говорит, что осталось за бортом (`⚠ truncated: 1384 file(s) with 13778 declaration(s)
-left out by --budget 6000 tok`). Через MCP у бюджета умолчание есть — там ответ читает агент с
-окном контекста.
+урезается, какой бы большой ни была. `--budget <токены>` ограничивает текстовый вывод целыми
+файлами, а заголовок сообщает, сколько файлов и объявлений пропущено. Вывод JSON ограничивает
+`--max-files`. Через MCP для текстового бюджета есть значение по умолчанию, поскольку агент
+читает ответ в окно контекста.
+
+При изменении условия компиляции Swift сверяйте `changed` с `git diff`. Сравнение объявлений
+может пропустить изменение внешнего `#if`, от которого зависит вложенная ветка или `#else`.
 
 `.gitignore` уважается:
 полностью: под git напрямую, а вне его — передавая каталог самому git как рабочее дерево с
@@ -337,6 +340,7 @@ sextant store use coverage    # тот, который собран из бол�
      • Sources/snap/Use.swift:7:12  [unconfirmed: line changed since indexing, line number as indexed]
 
 ── ⚠ stale index: 2 file(s) changed since it was built; positions are stated against the current text — run `sextant index` to refresh
+   symbol relationships and counts come from the previous build. Matching a line locates it in the current text without verifying which symbol it resolves to
    1 position(s) moved to their current lines (the lines themselves are unchanged since indexing)
    1 position(s) unconfirmed, marked [unconfirmed]: their line changed or their file is gone since indexing — not verifiable against the current text
    not in the index — 'work' written in changed files (text match only: same name, possibly another symbol; not counted above): 3
@@ -351,8 +355,10 @@ sextant store use coverage    # тот, который собран из бол�
 об изменившихся объявлениях появляется, когда в изменённом Swift-файле объявление добавлено, удалено
 или сменило сигнатуру, или когда изменился заголовок C-семейства; правка внутри тел её не вызывает.
 `--json` приобретает `indexedLine` и `unconfirmed` у позиции и объект `staleness` у каждого
-результата (у `context` и `blast` тоже); больше ничего не меняется, и на свежем индексе вывод байт в
-байт такой же, как без этого. Текст, из которого файл проиндексирован, берётся из объектов git для
+результата (у `context` и `blast` тоже). `staleness.symbolResolutionVerified` равно `false`,
+потому что связи и счётчики получены из проиндексированной сборки. Совпавшая строка указывает
+позицию в текущем тексте. Для проверки привязки к символу нужна пересборка индекса.
+Текст, из которого файл проиндексирован, берётся из объектов git для
 файла, чистого на момент индексации; для грязного (и для каждого исходника вне git) `sextant index`
 хранит копию в `~/Library/Caches/sextant/index-snapshot-text/`. Сторы, которые судят по времени
 сборки, сохраняют простую метку: без снимка нет проиндексированного текста, против которого
@@ -382,7 +388,7 @@ homebrew-core.
 **2. Готовый бинарь из релиза** — macOS universal (arm64 + x86_64), без Homebrew:
 
 ```bash
-V=0.9.1
+V=0.10.0
 curl -fsSL -O "https://github.com/RSafargalin/sextant/releases/download/v$V/sextant-$V-macos-universal.tar.gz"
 shasum -a 256 "sextant-$V-macos-universal.tar.gz"   # сверьте с sha256 в теле релиза
 tar -xzf "sextant-$V-macos-universal.tar.gz"

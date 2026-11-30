@@ -61,7 +61,7 @@ public enum MCPTools {
                 "type": "object",
                 "properties": [
                     "package": ["type": "string", "description": "Package name (for example MyLibrary) — its entire public surface."],
-                    "type": ["type": "string", "description": "Type name — only that type, an exact filter rather than grepping the output."],
+                    "type": ["type": "string", "description": "Type name, simple or qualified (Outer.Inner) — only that type, at any depth; an exact filter rather than grepping the output."],
                     "scope": ["type": "string", "description": "Subdirectory of the project, to narrow the area."],
                     "budget": ["type": "integer", "description": "Token budget for the surface (default: budget from .sextant.json, else 8000; from 500 to \(TokenBudget.maximum) — a value outside is moved to the nearer bound and the answer says so)."]
                 ]

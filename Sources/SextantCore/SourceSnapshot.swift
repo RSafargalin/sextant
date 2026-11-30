@@ -28,8 +28,7 @@ public struct SourceSnapshot: Codable, Sendable, Equatable {
         /// The blob hash of the content; nil when the file did not exist (deleted from `HEAD`).
         public let hash: String?
         public let size: Int?
-        /// Modification time, seconds since 1970. Outside git a file whose size and time both match
-        /// is taken as unchanged without being read; a changed time alone leads to a hash.
+        /// Modification time, seconds since 1970, as recorded in the snapshot.
         public let modified: Double?
 
         public init(hash: String?, size: Int?, modified: Double?) {
@@ -191,13 +190,9 @@ public struct SourceSnapshot: Codable, Sendable, Equatable {
                 changed.append(path)
                 continue
             }
-            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let size = values?.fileSize
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
             if size != recorded.size {
                 changed.append(path)
-                continue
-            }
-            if let modified = values?.contentModificationDate?.timeIntervalSince1970, modified == recorded.modified {
                 continue
             }
             if Self.blobHash(ofFile: url.path) != recorded.hash { changed.append(path) }

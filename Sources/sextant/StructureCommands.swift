@@ -174,7 +174,10 @@ func runAPI(arguments: [String]) -> Int32 {
         let surface = PublicAPI.summaries(projectRoot: root, package: package, type: type, index: index,
                                           compileDatabaseRoot: databaseRoot, fileLimit: fileLimit)
         printJSON(surface)
-        if let type, surface.isEmpty { reportError(PublicAPI.missingType(type)) }
+        if let type, surface.isEmpty {
+            reportError(PublicAPI.unmatchedType(type, projectRoot: root, package: package, index: index,
+                                                compileDatabaseRoot: databaseRoot, fileLimit: fileLimit))
+        }
         conditional.forEach(reportError)
         StructuralCoverage.report(unanswered).forEach(reportError)
         StructuralCoverage.exclusionNote().forEach(reportError)
